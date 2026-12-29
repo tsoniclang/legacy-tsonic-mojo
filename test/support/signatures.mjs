@@ -1,6 +1,6 @@
 // Small libraries with each kind of type in each place of a signature, and with calls that no class answers. Nobody calls their functions.
 const box = "export class Box {}\n", mark = "export class Mark { name: string; constructor(name: owned<string>) { this.name = move(name); } @drop end(this: mut<Mark>): void {} }\n";
-const twin = "export class Twin implements Copyable { left: int32; constructor() { this.left = 1; } }\n";
+const twin = "export class Twin implements Clone { left: int32; constructor() { this.left = 1; } }\n";
 const none = "export interface None { ask(): int32; }\n", some = "export interface Some { ask(): int32; }\nexport class One implements Some { constructor() {} ask(): int32 { return 1; } }\n";
 const pair = mark + "export class Pair<T> { first: T; constructor(first: owned<T>) { this.first = move(first); } }\n";
 
@@ -12,9 +12,8 @@ const kinds = [
     ["plain class", "Box", box], ["class with a hook", "Mark", mark], ["class that can be copied", "Twin", twin], ["class with an argument", "Pair<Mark>", pair],
     ["interface without a class", "None", none, holds], ["interface with a class", "Some", some, holds],
     ["union", "string | Mark", mark], ["absence", "Mark | null", mark], ["absence of an interface", "None | null", none, holds],
-    ["list", "Mark[]", mark], ["list of interfaces", "None[]", none, holds], ["array", "Mark[3]", mark], ["slice", "Slice<Mark>", mark], ["map", "Map<string, Box>", box],
+    ["list", "Mark[]", mark], ["list of interfaces", "None[]", none, holds], ["array", "Mark[3]", mark], ["slice", "Slice<Mark>", mark],
     ["function", "(x: Box) => Mark", box + mark, holds], ["function that gives nothing", "() => void", "", holds],
-    ["shared", "Shared<Box>", box], ["weak", "Weak<Box>", box], ["mutex", "Mutex<int32>", ""], ["atomic", "Atomic<int32>", ""], ["unknown", "Unknown", ""], ["position", "Position", ""],
     ["task", "Task<Box>", box], ["sequence", "Sequence<Mark>", mark], ["later sequence", "AsyncSequence<None>", none],
 ];
 
@@ -48,7 +47,7 @@ const places = [
 ];
 
 // The places in which nobody owns the value. The language has a slice only there.
-const lent = /^(?:input|input that changes|(?:changed )?input of an? .*|loan .*)$/;
+const lent = /^(?:input|input that changes|(?:changed )?input of an interface|input of a function value|loan .*)$/;
 
 // No class of the program has these interfaces. Their calls get owners, literals and results of other calls.
 const calls = mark + `interface None { put(x: owned<Mark>): int32; two(x: owned<Mark>, n: int32, y: owned<Mark>): Mark; stop(x: owned<Mark>): never;
@@ -61,6 +60,24 @@ export function literals(a: None): void { a.look(["q"], [1, 2], "s", x => x + 1,
 export async function waits(a: owned<None>): Task<int32> { let sum = await a.later(new Mark("d")); for (const n of a.all(new Mark("e"))) sum += n; return sum; }
 `;
 
-// { name, source }
-export const signatures = [{ name: "calls through an interface without a class", source: calls }, ...kinds.flatMap(([kind, type, needs, held = false]) => places.filter(([place]) => kind !== "slice" || (lent.test(place) && place !== "input of a task"))
-    .map(([place, library]) => ({ name: `${kind} as ${place}`, source: needs + library(type, held ? `origins<${type}, x>` : type) })))];
+// Each rejected signature reports the invalid type at its own declaration.
+// If both ends of the same signature need ownership, the input is checked first.
+function rejected(place, source) {
+    const pattern = place === "both of an interface with a class" ? /owned<Slice<Mark>>/g : /owned<Slice<Mark>>|Slice<Mark>/g;
+    const positions = Array.from(source.matchAll(pattern), match => ({
+        code: "SIG11", module: ["app", "entry"], start: match.index, end: match.index + match[0].length,
+    }));
+    // Resolving the callable input fails before its enclosing result is checked.
+    return place === "result of a function value" ? positions.slice(0, 1) : positions;
+}
+
+export const signatures = [{ name: "calls through an interface without a class", source: calls }];
+export const refusedSignatures = [];
+for (const [kind, type, needs, held] of kinds) {
+    for (const [place, library] of places) {
+        const source = needs + library(type, held ? `origins<${type}, x>` : type);
+        const name = `${kind} as ${place}`;
+        if (kind === "slice" && !lent.test(place)) refusedSignatures.push({ name, source, expected: rejected(place, source) });
+        else signatures.push({ name, source });
+    }
+}

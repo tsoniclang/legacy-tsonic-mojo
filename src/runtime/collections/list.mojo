@@ -5,7 +5,7 @@ from std.os import abort
 from std.traits import is_trivially_movable
 
 from .fault import Failure, bounds
-from .place import Change, Planned, Read, forget, takefrom
+from .place import Change, Read, endvalue, exchangeplace, forget, takefrom
 from .slice import viewarray
 
 
@@ -42,21 +42,9 @@ def removeat[T: Movable](mut list: List[T], at: UInt32, place: StaticString) rai
     return list.pop(Int(at))
 
 
-def clearplanned[T: Planned](mut list: List[T]) raises T.Error:
-    """From the last element to the first. The memory stays."""
-    shrinkplanned(list, 0)
-
-
-def shrinkplanned[T: Planned](mut list: List[T], count: Int) raises T.Error:
-    var pending: Optional[T.Error] = None
-    while len(list) > count:
-        var last = list.pop()
-        try:
-            last^.release()
-        except error:
-            pending = error^
-    if pending:
-        raise pending.take()
+def drainlist[T: Movable](ref list: List[T]) -> List[T]:
+    """Keep the reservation even when ending an element fails."""
+    return exchangeplace(list, List[T](capacity=list.capacity()))
 
 
 def resizelist[T: Copyable & Deinitable](mut list: List[T], count: UInt32, value: T):
@@ -64,30 +52,6 @@ def resizelist[T: Copyable & Deinitable](mut list: List[T], count: UInt32, value
         list.shrink(Int(count))
     else:
         list.resize(Int(count), value)
-
-
-def resizeplanned[T: Planned & Copyable](mut list: List[T], count: UInt32, value: T) raises T.Error:
-    if Int(count) <= len(list):
-        shrinkplanned(list, Int(count))
-        return
-    list.reserve(Int(count))
-    while len(list) < Int(count):
-        list.append(value.copy())
-
-
-def resizecut[T: Copyable](mut list: List[T], count: UInt32, value: T) -> List[T]:
-    """The elements that are too many, for a release by steps."""
-    var rest: List[T] = []
-    if Int(count) >= len(list):
-        list.reserve(Int(count))
-        while len(list) < Int(count):
-            list.append(value.copy())
-        return rest^
-    rest.reserve(len(list) - Int(count))
-    while len(list) > Int(count):
-        rest.append(list.pop())
-    rest.reverse()
-    return rest^
 
 
 # Appending. `room` is the number of single elements that still come after these.
@@ -100,17 +64,31 @@ def appendcopied[T: Copyable](mut list: List[T], view: Span[T, Read]):
 
 
 def appendcopied[T: Copyable](mut list: List[T], room: UInt32, view: Span[T, Read]):
-    list.reserve(checkedcount(len(list) + len(view) + Int(room)))
+    spreadroom(list, room, len(view))
     list.extend(view)
 
 
+@always_inline
+def beginsuffix[T: Copyable](mut suffix: List[T], room: UInt32, prefix: Span[T, Read]):
+    # Check the original spread now. Only the later fills need private storage.
+    _ = checkedcount(len(prefix) + Int(room))
+    suffix.reserve(Int(room))
+
+
+def appendlist[T: Movable](mut list: List[T], var other: List[T]):
+    var size = checkedcount(len(list) + len(other))
+    if size > list.capacity():
+        list.reserve(max(size, min(Int(0xffffffff), 2 * list.capacity())))
+    list.extend(other^)
+
+
 def appendlist[T: Movable](mut list: List[T], room: UInt32, var other: List[T]):
-    list.reserve(checkedcount(len(list) + len(other) + Int(room)))
+    spreadroom(list, room, len(other))
     list.extend(other^)
 
 
 def appendarray[T: Movable, count: Int](mut list: List[T], room: UInt32, var other: Array[T, count]):
-    list.reserve(checkedcount(len(list) + count + Int(room)))
+    spreadroom(list, room, count)
     appendmoved(list, viewarray(other))
     forget(other^)
 
@@ -140,6 +118,14 @@ def takeelement[T: Movable](view: Span[T, Change], at: UInt32) -> Optional[T]:
     return takefrom(view[Int(at)])
 
 
+def endgap[T: Deinitable & Movable](view: Span[T, Change], first: UInt32, after: UInt32 = 0xffff_ffff):
+    """Only the unclaimed half-open range still contains native values."""
+    var i = min(len(view), Int(after))
+    while i > Int(first):
+        i -= 1
+        endvalue(takefrom(view[i]))
+
+
 def skippedof[T: Movable](view: Span[T, Change], gaps: List[UInt32], tail: Int = 0) -> List[T]:
     """Take disjoint [first, after) intervals, clipped to the source."""
     var size = tail
@@ -157,7 +143,7 @@ def skippedfrom[T: Movable](view: Span[T, Change], gaps: List[UInt32], width: UI
     var skipped = skippedof(view, gaps, max(len(view) - Int(width), 0))
     for i in range(Int(width), len(view)):
         # The loop visits only the suffix after the skipped prefix.
-        skipped.append(takefrom(view.unsafe_get(i)))
+        skipped.append(takefrom(view[i]))
     return skipped^
 
 
@@ -166,7 +152,7 @@ def tailof[T: Movable](view: Span[T, Change], width: UInt32) -> List[T]:
     var tail = List[T](capacity=max(len(view) - Int(width), 0))
     for i in range(Int(width), len(view)):
         # Each remaining element moves exactly once before the source ends.
-        tail.append(takefrom(view.unsafe_get(i)))
+        tail.append(takefrom(view[i]))
     return tail^
 
 
@@ -187,3 +173,36 @@ def changed[T: Movable, count: Int, changes: Int](
         array[Int(at[i])] = takefrom(values[i])
     forget(values^)
     return array^
+
+
+@always_inline
+def reserveadditional[T: Movable](mut list: List[T], extra: UInt32):
+    list.reserve(checkedcount(len(list) + Int(extra)))
+
+
+@always_inline
+def spreadroom[T: Movable](mut list: List[T], extra: UInt32, count: Int):
+    var required = checkedcount(len(list) + count + Int(extra))
+    if required > list.capacity():
+        list.reserve(max(required, min(Int(0xffffffff), 2 * list.capacity())))
+
+
+def detachafter[T: Movable](mut list: List[T], count: UInt32) -> List[T]:
+    """No element end can observe a partially detached suffix."""
+    var rest = List[T]()
+    if len(list) > Int(count):
+        rest.reserve(len(list) - Int(count))
+        while len(list) > Int(count):
+            rest.append(list.pop())
+        rest.reverse()
+    return rest^
+
+
+@always_inline
+def duplicate[T: Copyable](value: T) -> T:
+    return value.copy()
+
+
+def enddetached[T: Movable & Deinitable](var rest: List[T]):
+    while len(rest) > 0:
+        endvalue(rest.pop())

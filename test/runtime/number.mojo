@@ -1,8 +1,8 @@
 # Every pair of a set of values with the limits of each type, against exact arithmetic in 128 bits.
 from std.memory import bitcast
 from std.sys import exit
-from tsonic_runtime.number_text import textof16, parsenumber
-from tsonic_runtime.number import (_device_remainder, toBfloat, toHalf, bfloatBits, halfBits, remainder16)
+from tsonic_runtime.number_text import textof16
+from tsonic_runtime.number import (_binary_remainder, toBfloat, toHalf, bfloatBits, halfBits, remainder16)
 from std.math import copysign, isnan
 from std.sys.info import bit_width_of
 from std.utils.numerics import inf, nan
@@ -134,7 +134,7 @@ def rounded[F: DType](mut r: Report, value: Int64):
     while abs(Int128(value)) >= unit << Int128(bits): unit *= 2
     r.expect("round", error * 2 < unit or (error * 2 == unit and ((made.cast[DType.int128]() // unit) & 1) == 0) or error == 0)
 
-def small[D: DType](mut r: Report):
+def small[D: DType](mut r: Report) raises:
     comptime infinity = 0x7C00 if D == DType.float16 else 0x7F80
     for i in range(65536):
         var bits = UInt16(i)
@@ -144,8 +144,8 @@ def small[D: DType](mut r: Report):
             var expected = "NaN" if i & 0x7FFF > infinity else "-Infinity" if i >= 0x8000 else "Infinity"
             r.expect("nonfinite", text == expected)
         else:
-            var read = parsenumber[D](text)
-            r.expect("round trip", read and bitcast[.uint16](read.value()) == bits)
+            var read = Scalar[D](atof(text))
+            r.expect("round trip", bitcast[.uint16](read) == bits)
             comptime if D == DType.float16:
                 r.expect("float16", bitcast[.uint16](toHalf(Float64(value))) == bits)
             else:
@@ -157,22 +157,51 @@ def edges(mut r: Report):
     r.expect("binary above", toHalf(Float64(1.0004882812500002)) == halfBits(0x3C01))
     r.expect("big integer", toBfloat(Int64(0x4040000000000001)) == bfloatBits(0x5E81))
     r.expect("unsigned", toBfloat(UInt64.max) == bfloatBits(0x5F80))
-    r.expect("exact decimal", parsenumber[.float16]("1.000488281250000000001").value() == halfBits(0x3C01))
-    r.expect("out of range", not parsenumber[.float16]("65520"))
     r.expect("shortest", textof16(halfBits(0x3C01)) == "1.001" and textof16(bfloatBits(1)) == "9e-41")
+    r.expect("large quotient", remainder64(1e300, 7) == 1)
+    r.expect("exponent transition", remainder64(9007199254740992.0, 3.0) == 2.0)
+    r.expect("float32 transition", remainder32(16777216.0, 3.0) == 1.0)
+    r.expect("tiny half", remainder16(halfBits(3), halfBits(2)) == halfBits(1))
+    var small64 = bitcast[.float64](UInt64(3))
+    r.expect("tiny double", bitcast[.uint64](remainder64(small64, bitcast[.float64](UInt64(2)))) == 1)
+    r.expect("negative zero", bitcast[.uint32](remainder32(-4.0, 2.0)) == 0x80000000)
+    r.expect("NaN divisor", isnan(remainder64(5.0, nan64)))
     r.expect("small remainder", remainder16(Float16(-5.5), Float16(2)) == -1.5)
-    r.expect("tiny remainder", _device_remainder[.uint16, 7, 8](bfloatBits(3), bfloatBits(2)) == bfloatBits(1))
-    r.expect("device negative", _device_remainder[.uint32, 23, 8](Float32(-5.5), Float32(2)) == -1.5)
-    r.expect("device signed zero", copysign(Float64(1), _device_remainder[.uint64, 52, 11](Float64(-4), Float64(2))) == -1)
-    r.expect("device zero divisor", isnan(_device_remainder[.uint32, 23, 8](Float32(2), Float32(0))))
-    r.expect("device infinite", _device_remainder[.uint32, 23, 8](Float32(3), infinity32) == 3)
+    r.expect("tiny remainder", remainder16(bfloatBits(3), bfloatBits(2)) == bfloatBits(1))
+    r.expect("binary negative", remainder32(Float32(-5.5), Float32(2)) == -1.5)
+    r.expect("binary signed zero", copysign(Float64(1), remainder64(Float64(-4), Float64(2))) == -1)
+    r.expect("binary zero divisor", isnan(remainder32(Float32(2), Float32(0))))
+    r.expect("binary infinite", remainder32(Float32(3), infinity32) == 3)
 
 
-def main():
+def checkrest(mut r: Report, x: Float64, y: Float64):
+    var actual = remainder64(x, y)
+    var exact = _binary_remainder[.uint64, 52, 11](x, y)
+    r.expect("binary64 residue", bitcast[.uint64](actual) == bitcast[.uint64](exact) or (isnan(actual) and isnan(exact)))
+
+
+def quotients(mut r: Report):
+    # 1 / 0.1 rounds up to 10 even though the exact quotient is below 10.
+    checkrest(r, 1, 0.1)
+    checkrest(r, -1, -0.1)
+    checkrest(r, 9007199254740991.0, 1)
+    checkrest(r, 9007199254740992.0, 1)
+    var seed = UInt64(88172645463325252)
+    for _ in range(16384):
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
+        var x = bitcast[.float64](seed)
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
+        checkrest(r, x, bitcast[.float64](seed))
+        checkrest(r, x, x / 11.0)
+        checkrest(r, x, x / 9007199254740991.0)
+
+
+def main() raises:
     var r = Report()
     small[.float16](r)
     small[.bfloat16](r)
     edges(r)
+    quotients(r)
     all[DType.int8](r); all[DType.int16](r); all[DType.int32](r); all[DType.int64](r)
     all[DType.uint8](r); all[DType.uint16](r); all[DType.uint32](r); all[DType.uint64](r)
     r.expect("float remainder", remainder64(5.5, -2.0) == 1.5 and remainder64(-5.5, 2.0) == -1.5 and remainder32(5.5, -2.0) == 1.5)

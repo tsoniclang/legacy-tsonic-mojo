@@ -5,7 +5,7 @@ import { type borrow, type ImplicitlyCopyable, is, move, type uint32 } from "@pl
 import { appendRow, createList, type List, rowAt } from "@platform/list";
 import type { External } from "@program/rows/boundary";
 import type { Program } from "@program/rows/program";
-import { kindArray, kindCallable, kindError, kindList, kindSequence, kindSlice, kindTask, kindUnknown } from "@types/domains/domains";
+import { kindArray, kindCallable, kindError, kindList, kindSequence, kindSlice, kindTask } from "@types/domains/domains";
 import type { TypeId, TypeRow } from "@types/rows/type-rows";
 import { foreignClassName } from "../layout/release.js";
 import { nativeCount, typeName } from "../layout/shape.js";
@@ -48,6 +48,8 @@ export class ExternalSite {
     readonly fails: boolean;
     inputs: List<ExternalInput>;
     readonly result: ExternalInput;
+    readonly providers: List<uint32>;
+    readonly rawSpan: boolean;
 
     constructor(program: Program, external: External) {
         const module = program.module(external.module);
@@ -86,7 +88,7 @@ export class ExternalSite {
             const convention = owned ? "var" : input.content.mutable() ? "mut" : "imm";
             if (program.types.kind(input.type).same(kindCallable)) {
                 const kind = device === null ? "Callback" : "DeviceCallback";
-                const available = device !== null || nativeCallback(program, input.type);
+                const available = device !== null || (nativeCallback(program, input.type) && callableInput(external, position, owned));
                 appendRow(this.inputs, new ExternalInput(owned ? "var" : "imm", available ? kind : "", true, false, false));
                 continue;
             }
@@ -101,8 +103,35 @@ export class ExternalSite {
         const result = span && signature.content.mutable()
             ? around("MutSpan", signatureType(program, external, program.types.argument(signature.result, 0)))
             : signatureType(program, external, signature.result);
+        this.providers = resultProviders(program, external);
+        this.rawSpan = span && (external.rules.effects.condition !== null || role === "read");
         this.result = new ExternalInput(reference ? "ref" : "", result, callback, false, false);
     }
+}
+
+function callableInput(external: External, position: uint32, takes: boolean): boolean {
+    if (takes) return true;
+    const receiver = external.signature.receiver;
+    if (receiver && position === 0) return true;
+    const rule = rowAt(external.rules.inputs.parameters, receiver ? position - 1 : position);
+    return !rule.retained && !rule.calls.later;
+}
+
+// Hidden loop and state arguments belong to the native signature alone.
+function resultProviders(program: Program, external: External): List<uint32> {
+    const signature = external.signature;
+    let result = createList<uint32>();
+    if (signature.content.owned()) return move(result);
+    const binding = program.types.binding(signature.origins);
+    for (let i: uint32 = 0; i < binding.count(); i += 1) {
+        const source = binding.at(i);
+        if (source.fieldCount() !== 0) continue;
+        const parameter = source.parameter;
+        const offset: uint32 = signature.receiver ? 1 : 0;
+        const position: uint32 = parameter === null ? 0 : parameter + offset;
+        appendRow(result, position);
+    }
+    return move(result);
 }
 
 // A host wrapper can expose one encoded field to a native device operation.
@@ -237,7 +266,7 @@ function nativeType(program: Program, external: NativeOwner | null, type: TypeId
     const kind = program.types.kind(type);
     const name = typeName(program, type);
     if (name !== null) {
-        if (is<RuntimeName>(name)) return kind.same(kindUnknown) || kind.same(kindError) ? name.name : "";
+        if (is<RuntimeName>(name)) return kind.same(kindError) ? name.name : "";
         return name.name;
     }
     const externalName = foreignClassName(program, type);
@@ -252,6 +281,16 @@ function nativeType(program: Program, external: NativeOwner | null, type: TypeId
     if (kind.same(kindSlice)) return around("Span", inside);
     const size = program.types.size(program.types.extent(type));
     return inside === "" || size === null ? "" : around("Array", concat(concat(inside, ", "), decimal(size)));
+}
+
+// Libraries §17. Reuse the same structural projection as a native file.
+// Nominal types only match a handle of the installed defining module.
+export function moduleValue(program: Program, type: TypeId): string {
+    if (foreignClassName(program, type) !== null) {
+        const layout = program.classLayout(type);
+        return layout === null ? "" : layout.form.external ?? "";
+    }
+    return signatureType(program, null, type);
 }
 
 export function externalSites(program: Program): List<ExternalSite> {

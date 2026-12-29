@@ -1,13 +1,13 @@
 import type { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
-import { Error, is, move, type mut, type owned, type uint32 } from "@platform/core";
+import { Error, is, type mut, type owned, type uint32 } from "@platform/core";
 import type { TypeId } from "@types/rows/type-rows";
-import { emptyField } from "../../layout/class.js";
-import { runtimeAddressof, runtimeCheckedelement, runtimeLend, runtimeLendmaybe, runtimeLendmaybebox, runtimeLendmut, runtimeLendstate,
-    type RuntimeName, runtimeObjectof, runtimePlaceas, runtimePlaceat, runtimeSharedvalue, runtimeUnionarm, runtimeViewarray, runtimeViewlist } from "../../runtime/catalog.js";
+import { runtimeAcknowledgedindex, runtimeAddressof, runtimeLend, runtimeLendmaybe, runtimeLendmaybebox, runtimeLendmut,
+    type RuntimeName, runtimeObjectof, runtimePackedat, runtimePlaceas, runtimePlaceat, runtimeUnionarm,
+    runtimeViewarray, runtimeViewlist } from "../../runtime/catalog.js";
 import { type Expression, Invoke, Load, Member, Subscript, Receiver, Reference, Specialize } from "../../tree/expression.js";
 import type { Type } from "../../tree/type.js";
-import { type ExpressionId, integer, invoke, invoke0, invoke1, invoke2, invoke3, named, reference, typeValue } from "../frame/expression.js";
+import { type ExpressionId, invoke, invoke0, invoke1, invoke2, invoke3, reference, typeValue } from "../frame/expression.js";
 import type { Link } from "../frame/link.js";
 import { valueType, whichType } from "../types/typing.js";
 
@@ -55,16 +55,16 @@ export function requirePlace(link: Link, input: ExpressionId): void {
             continue;
         }
         if (!is<Invoke>(row)) break;
-        if (row.byReference || link.calls(at, runtimePlaceat) || link.calls(at, runtimeCheckedelement)) return;
+        if (row.byReference || link.calls(at, runtimePlaceat) || link.calls(at, runtimeAcknowledgedindex)) return;
         const callee = link.tree.expressions.at(row.callee);
         if (is<Specialize>(callee) && link.staticPlace(callee.callee)) return;
-        if (link.calls(at, runtimeUnionarm) || link.calls(at, runtimePlaceas)) {
+        if (link.calls(at, runtimeUnionarm) || link.calls(at, runtimePlaceas) || link.calls(at, runtimePackedat)) {
             at = link.tree.expressions.item(row.inputs, 0);
             continue;
         }
         if (!is<Member>(callee)) break;
         const name = callee.name;
-        if (name !== "at" && name !== "unsafe_get" && name !== "unsafe_value" && name !== "keyat" && name !== "valueat") break;
+        if (name !== "at" && name !== "value" && name !== "keyat" && name !== "valueat") break;
         at = callee.value;
     }
     throw new Error("A Mojo loan needs a place with storage");
@@ -79,10 +79,9 @@ export function requireLoanType(link: mut<Link>, actual: TypeId, wanted: TypeId)
 
 export function runtimeCall(link: mut<Link>, name: RuntimeName, input: ExpressionId): ExpressionId {
     const called = name.name;
-    if (called === runtimeLend.name || called === runtimeLendmut.name || called === runtimeLendstate.name
+    if (called === runtimeLend.name || called === runtimeLendmut.name
         || called === runtimeLendmaybe.name || called === runtimeLendmaybebox.name || called === runtimeObjectof.name
-        || called === runtimeViewlist.name || called === runtimeViewarray.name || called === runtimeAddressof.name
-        || called === runtimeSharedvalue.name) requirePlace(link, input);
+        || called === runtimeViewlist.name || called === runtimeViewarray.name || called === runtimeAddressof.name) requirePlace(link, input);
     const binding = link.runtime(name);
     const callee = reference(link.tree, binding);
     return invoke1(link.tree, callee, input);
@@ -115,12 +114,7 @@ export function whichConstructor(link: mut<Link>, number: uint32): ExpressionId 
 
 // Point(x=a, y=b), an object with all its fields
 export function newObject(link: mut<Link>, type: TypeId, fields: owned<IdList<Expression>>): ExpressionId {
-    let inputs = move(fields);
-    if (inputs.count() === 0) {
-        const nothing = integer(link.tree, 0);
-        inputs.append(named(link.tree, emptyField, nothing));
-    }
     const form = valueType(link, type);
     const callee = typeValue(link.tree, form);
-    return invoke(link.tree, callee, inputs);
+    return invoke(link.tree, callee, fields);
 }

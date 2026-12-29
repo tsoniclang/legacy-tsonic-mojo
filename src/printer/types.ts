@@ -5,7 +5,7 @@ import type { Binding } from "../tree/binding.js";
 import { Intrinsic, NumberName } from "../tree/intrinsic.js";
 import type { Run } from "../tree/run.js";
 import type { Tree } from "../tree/tree.js";
-import { Associated, ComputedName, type Convention, conventionEnd, conventionPlace, CountName, MethodType, type OriginName, TextName, TruthName,
+import { InteriorOrigin, Associated, TraitPair, ComputedName, type Convention, conventionEnd, conventionPlace, CountName, MethodType, type OriginName, TextName, TruthName,
     type Type } from "../tree/type.js";
 import { Names } from "./names.js";
 import { identifier, quote } from "./words.js";
@@ -30,10 +30,30 @@ export class TypePrinter {
         const row = this.tree.types.at(id);
         const name = row.name;
         if (is<Id<Binding>>(name)) this.name(name);
+        else if (is<TraitPair>(name)) {
+            this.type(name.first);
+            this.out.text(" & ");
+            this.type(name.second);
+        }
         else if (is<Associated>(name)) {
             this.type(name.owner);
             this.out.text(".");
             identifier(this.out, name.name);
+        }
+        else if (is<InteriorOrigin>(name)) {
+            this.intrinsic("type_of");
+            this.out.text("(");
+            this.intrinsic("Pointer");
+            this.out.text("(to=self.");
+            identifier(this.out, name.field);
+            const arm = name.arm;
+            if (name.scheduled) this.out.text(".value().at())).origin");
+            else if (arm === null) this.out.text(name.indirect ? ".value()[])).origin" : ".value())).origin");
+            else {
+                this.out.text("[");
+                this.type(arm);
+                this.out.text("])).origin");
+            }
         }
         else if (is<ComputedName>(name)) this.name(name.callee);
         else if (is<CountName>(name)) this.out.text(decimal(name.value));
@@ -48,7 +68,9 @@ export class TypePrinter {
 
     // `deinit self` takes an owner. A thin function type spells this `var`.
     private method(this: mut<TypePrinter>, type: MethodType): void {
-        this.out.text(type.receiver.convention.same(conventionEnd) ? "def(var " : "def(");
+        this.out.text("def(");
+        if (type.receiver.convention.same(conventionEnd)) this.out.text("var ");
+        else this.convention(type.receiver.convention);
         this.type(type.receiver.type);
         const inputs = type.parameters;
         for (let i: uint32 = 0; i < inputs.count; i += 1) {
@@ -59,7 +81,7 @@ export class TypePrinter {
         }
         this.out.text(")");
         this.raises(type.outcome.error);
-        this.out.text(" thin -> ");
+        this.out.text(type.thin ? " thin -> " : " -> ");
         const result = type.outcome.value;
         if (result === null) this.out.text("None");
         else this.type(result);

@@ -1,7 +1,7 @@
 import type { Graph } from "@base/order/graph";
 import { Id } from "@base/identity/id";
 import { type Uint32Vector, zeros } from "@base/identity/uint32-vector";
-import { AggregateConstant, type Constant, type ConstantId, FilledConstant, PatternConstant, TextConstant } from "@core/storage/constant";
+import { AggregateConstant, type Constant, type ConstantId, FilledConstant, TextConstant } from "@core/storage/constant";
 import type { ModuleConstantKey } from "@core/storage/key";
 import { type borrow, type ImplicitlyCopyable, is, type mut, type uint32 } from "@platform/core";
 import { Cleanup } from "@core/storage/layout";
@@ -16,7 +16,7 @@ import type { TypeId, TypeRow } from "@types/rows/type-rows";
 import type { Boxes } from "./box.js";
 import { fieldAt, ownStruct } from "./class.js";
 import { plainType } from "./shape.js";
-import { tagged } from "./union.js";
+import { dispatched, tagged } from "./union.js";
 
 // Where a constant is.
 class ConstantHome implements ImplicitlyCopyable {
@@ -109,7 +109,7 @@ export class Bits {
         if (is<TextConstant>(row) && this.numbers.at(id.position) !== 0) return homeKept;
         if (is<AggregateConstant>(row)) return this.has(row.type) ? homeStatic : homeKept;
         if (is<FilledConstant>(row)) return this.has(row.type) ? homeStatic : homeKept;
-        return is<PatternConstant>(row) ? homeKept : homeInline;
+        return homeInline;
     }
 
     // By constant: not zero if the loop keeps it. A function that reads it needs the loop.
@@ -127,6 +127,8 @@ function unionConstant(program: Program, id: ConstantId): boolean {
 // The graph accounts for the contents of an array, a union or a struct.
 function simple(program: Program, type: TypeId): boolean {
     const kind = program.types.kind(type);
+    // Dispatch values carry an origin even when the current arm is absent.
+    if (dispatched(kind)) return false;
     if (kind.same(kindUnion) || kind.same(kindArray) || plainType(program, type)) return true;
     if (!ownStruct(program, type)) return false;
     // A wider native alignment can put the arm in a block. It then needs a copy and an end.

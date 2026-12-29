@@ -46,7 +46,7 @@ function printItem(code: mut<Code>, item: Item): void {
         code.labels(item.routine);
         code.text.out.text("def ");
         code.name(item.binding);
-        code.routine(item.routine, null);
+        code.routine(item.routine, null, null);
     } else if (is<AliasItem>(item)) {
         code.text.out.text("comptime ");
         code.name(item.binding);
@@ -78,7 +78,10 @@ function declare(code: mut<Code>, tree: Tree): void {
     const count = tree.items.count();
     for (let position: uint32 = 0; position < count; position += 1) {
         const item = tree.items.row(position);
-        if (is<FunctionItem>(item)) code.declare(item.binding);
+        if (is<FunctionItem>(item)) {
+            // An overload set has one binding. Equal spellings with different ids still compete.
+            if (!code.text.names.declared(item.binding)) code.declare(item.binding);
+        }
         else if (is<AliasItem>(item)) code.declare(item.binding);
         else if (is<ConstantItem>(item)) code.declare(item.binding);
         else if (is<StructItem>(item)) code.declare(item.binding);

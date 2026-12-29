@@ -1,15 +1,18 @@
+import { useTake } from "@core/bodies/verified";
+import { readSlot } from "./access.js";
 import { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import { Call } from "@core/operations/call";
 import { CallableConstant, type Constant } from "@core/storage/constant";
 import type { OperationId } from "@core/operations/operation";
 import type { Operand, Taken } from "@core/storage/place";
-import type { SlotId } from "@core/storage/slot";
+import { constantSlot, isLoop, isTemporary, type SlotId, SlotUse } from "@core/storage/slot";
 import { Error, is, type mut, type uint32 } from "@platform/core";
 import type { PassingMode, TypeId } from "@types/rows/type-rows";
-import { runtimeForget, runtimeJoin, runtimeLend, type RuntimeName } from "../../runtime/catalog.js";
+import { runtimeForget, runtimeLend, type RuntimeName } from "../../runtime/catalog.js";
+import { scalar } from "../../layout/union.js";
 import { Binding } from "../../tree/binding.js";
-import { type Expression, Invoke, ListLiteral, Load, Member, Reference, Subscript, Take } from "../../tree/expression.js";
+import { Choice, type Expression, Invoke, ListLiteral, Load, Member, Reference, Subscript, Take } from "../../tree/expression.js";
 import { Intrinsic, intrinsicString } from "../../tree/intrinsic.js";
 import { Assign, Evaluate, Inferred, Variable } from "../../tree/statement.js";
 import type { Type } from "../../tree/type.js";
@@ -87,33 +90,35 @@ export function passed(frame: mut<Frame>, source: Source, value: Taken, type: Ty
     return load(frame.link.tree, pointer, false);
 }
 
-// A checked element has a saved pointer. Its base remains the place used at the bound.
-function loadBase(frame: Frame, row: Load): ExpressionId {
-    const base = frame.selections.lookup(row.pointer.position, 1);
-    return base === null ? row.pointer : new Id<Expression>(base);
-}
-
 // The variable that a place is a part of, or null.
 export function variableOf(frame: Frame, value: ExpressionId): Id<Binding> | null {
     let row: Expression = frame.link.tree.expressions.at(value);
-    while (!is<Reference>(row)) {
-        if (is<Member>(row)) row = frame.link.tree.expressions.at(row.value);
+    while (true) {
+        if (is<Reference>(row)) {
+            const base = frame.original(row.binding);
+            if (base === null) return row.binding;
+            row = frame.link.tree.expressions.at(base);
+        } else if (is<Member>(row)) row = frame.link.tree.expressions.at(row.value);
         else if (is<Subscript>(row)) row = frame.link.tree.expressions.at(row.value);
-        else if (is<Load>(row)) row = frame.link.tree.expressions.at(loadBase(frame, row));
+        else if (is<Load>(row)) row = frame.link.tree.expressions.at(row.pointer);
         else if (is<Invoke>(row) && is<Member>(frame.link.tree.expressions.at(row.callee))) {
             row = frame.link.tree.expressions.at(row.callee);
         } else return null;
     }
-    return row.binding;
 }
 
 // Whether a call gets a part of the variable, including through a subscript or saved reference.
 function reads(frame: Frame, value: ExpressionId, variable: Id<Binding>): boolean {
     const row = frame.link.tree.expressions.at(value);
+    if (is<Choice>(row)) return reads(frame, row.test, variable) || reads(frame, row.yes, variable) || reads(frame, row.no, variable);
     if (is<Member>(row)) return reads(frame, row.value, variable);
-    if (is<Load>(row)) return reads(frame, loadBase(frame, row), variable);
+    if (is<Load>(row)) return reads(frame, row.pointer, variable);
     if (is<Subscript>(row)) return reads(frame, row.value, variable) || reads(frame, row.index, variable);
-    if (!is<Invoke>(row)) return is<Reference>(row) && row.binding.same(variable);
+    if (is<Reference>(row)) {
+        const base = variableOf(frame, value);
+        return base !== null && base.same(variable);
+    }
+    if (!is<Invoke>(row)) return false;
     for (let position: uint32 = 0; position < row.inputs.count; position += 1) {
         const input = frame.link.tree.expressions.item(row.inputs, position);
         const part = variableOf(frame, input);
@@ -128,14 +133,13 @@ function reads(frame: Frame, value: ExpressionId, variable: Id<Binding>): boolea
 function apart(frame: mut<Frame>, target: ExpressionId, value: ExpressionId, type: Id<Type>, moves: boolean): ExpressionId {
     const name = frame.link.tree.types.at(type).name;
     if (is<Intrinsic>(name) && frame.link.tree.types.at(type).inputs.count === 0 && name.name !== intrinsicString.name) return value;
-    // An ordinary pointer has its own origin. Only a checked element retains the collection as its base.
+    // A pointer has its own origin. A subscript retains the original collection as its base.
     const destination = frame.link.tree.expressions.at(target);
-    const pointer = is<Load>(destination) && frame.selections.lookup(destination.pointer.position, 1) === null;
-    const variable = pointer ? null : variableOf(frame, target);
+    const variable = is<Load>(destination) ? null : variableOf(frame, target);
     const inside = variable !== null && is<Invoke>(frame.link.tree.expressions.at(value)) && reads(frame, value, variable);
     // A list that is written out gets its type only from a variable.
     const list = !is<Reference>(destination) && is<ListLiteral>(frame.link.tree.expressions.at(value));
-    if (!inside && !list && !frame.link.calls(value, runtimeJoin)) return value;
+    if (!inside && !list) return value;
     const kept = frame.keep(value, type);
     return moves ? frame.link.tree.expressions.add(new Take(kept)) : kept;
 }
@@ -151,21 +155,42 @@ export function declare(frame: mut<Frame>, source: Source, slot: SlotId, value: 
     const row = source.slot(slot);
     const type = fixedSlot(frame.link, slot) ?? contentType(frame.link, row.type, row.content);
     const held = heldAs(frame.link, row.type, row.content);
+    // Traversal has a single read loan that no other operation can replace.
+    if (value !== null && isLoop(row) && held.same(heldRead)) {
+        if (is<Reference>(frame.link.tree.expressions.at(value))) return frame.settle(slot, value);
+        return bindReference(frame, source, slot, value);
+    }
+    const role = row.role;
+    if (value !== null && is<SlotUse>(role) && role.same(constantSlot)
+        && scalar(source.program.types.kind(row.type)) && frame.isItem(value)) {
+        return frame.settle(slot, value);
+    }
     const binding = frame.link.tree.bindings.add(new Binding(source.wanted(slot)));
     const first = value === null ? null : holding(frame.link, value, held);
     frame.statement(new Variable(binding, type, first));
     frame.bind(slot, binding, held);
 }
 
-// Bind a computed address once, before other operands can change its index.
-export function lendInput(frame: mut<Frame>, source: Source, variables: Variables, slot: SlotId, value: ExpressionId): void {
+// A local reference names the same place, with the origin inferred by Mojo.
+function aliasOf(frame: mut<Frame>, source: Source, slot: SlotId, value: ExpressionId): Id<Binding> {
     const binding = frame.link.tree.bindings.add(new Binding(source.wanted(slot)));
     frame.statement(new Inferred(binding, value, true));
-    if (source.nested(slot)) {
-        const name = reference(frame.link.tree, binding);
-        return give(frame, source, variables, slot, new Result(name, true));
-    }
+    frame.alias(binding, value);
+    return binding;
+}
+
+function bindReference(frame: mut<Frame>, source: Source, slot: SlotId, value: ExpressionId): void {
+    if (isTemporary(source.slot(slot)) && is<Reference>(frame.link.tree.expressions.at(value))) return frame.settle(slot, value);
+    const alias = aliasOf(frame, source, slot, value);
+    frame.bind(slot, alias, heldValue);
+}
+
+// Bind a computed address once, before other operands can change its index.
+export function lendInput(frame: mut<Frame>, source: Source, slot: SlotId, value: ExpressionId): ExpressionId | null {
+    const binding = aliasOf(frame, source, slot, value);
+    if (source.nested(slot)) return reference(frame.link.tree, binding);
     frame.bind(slot, binding, heldValue);
+    return null;
 }
 
 // Puts the result of the current operation where its slot is.
@@ -184,7 +209,7 @@ export function give(frame: mut<Frame>, source: Source, variables: Variables, sl
     }
     if (!variables.read(slot)) {
         // Nothing has to be released, for example `null` in a union with an owner.
-        const ended = row.content.owned() && frame.link.layout.releasing.has(row.type);
+        const ended = row.content.owned() && source.manual(row.type);
         if (!ended && is<ListLiteral>(frame.link.tree.expressions.at(value))) {
             frame.keep(value, type);
             return;
@@ -199,7 +224,10 @@ export function give(frame: mut<Frame>, source: Source, variables: Variables, sl
         const filled = method1(frame.link.tree, space, "fill", given);
         return frame.statement(new Evaluate(filled, true));
     }
-    if (variables.beginsAt(slot, frame.current)) return declare(frame, source, slot, value);
+    if (variables.beginsAt(slot, frame.current)) {
+        if (!held.same(heldValue) && variables.reference(source, slot)) return bindReference(frame, source, slot, value);
+        return declare(frame, source, slot, value);
+    }
     const place = frame.variable(slot);
     const target = holding(frame.link, place, held);
     const given = holding(frame.link, value, held);
@@ -243,4 +271,40 @@ export function inputType(source: Source, operation: Call, position: uint32): Ty
     const constant = source.program.value(value);
     if (!is<CallableConstant>(constant)) throw new Error("Expected a value with a slot or a function");
     return constant.type;
+}
+
+// Take the ordered suffix of expressions left open for this operation.
+export function takeInputs(frame: mut<Frame>, source: Source, native: boolean): void {
+    const inputs = source.code.uses(frame.current);
+    let count: uint32 = 0;
+    let takes = false;
+    let compute = native;
+    for (let position: uint32 = 0; position < inputs.count; position += 1) {
+        const input = source.code.use(source.code.at(inputs, position));
+        const slot = readSlot(source.code, input);
+        if (slot === null) continue;
+        if (source.nested(slot)) {
+            if (takes) compute = true;
+            count += 1;
+        } else if (input.action.same(useTake) && source.slot(slot).content.owned()) {
+            if (source.layout.releasing.has(source.slot(slot).type) || frame.space(slot) !== null) takes = true;
+        }
+    }
+    // An error in a later input must still find the earlier owner in its place.
+    if (compute) frame.flush();
+    frame.take(count);
+}
+
+export function resultValue(frame: mut<Frame>, source: Source, variables: Variables, result: SlotId): ExpressionId {
+    const row = source.slot(result);
+    const output = source.code.body.result;
+    if (output === null || !output.type.same(row.type)) throw new Error("Expected a result of the type that the body gives");
+    const held = heldAs(frame.link, row.type, row.content);
+    if (variables.returned(result)) {
+        const last = frame.pop();
+        const whole = row.content.owned() ? onward(frame.link, row.type, last.value) : last.value;
+        return holding(frame.link, whole, held);
+    }
+    const kept = whole(frame, source, result);
+    return holding(frame.link, kept, held);
 }

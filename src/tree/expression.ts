@@ -105,6 +105,18 @@ export class Member implements ImplicitlyCopyable {
     }
 }
 
+export class ByteRange implements ImplicitlyCopyable {
+    readonly value: Id<Expression>;
+    readonly start: Id<Expression>;
+    readonly end: Id<Expression>;
+
+    constructor(value: Id<Expression>, start: Id<Expression>, end: Id<Expression>) {
+        this.value = value;
+        this.start = start;
+        this.end = end;
+    }
+}
+
 export class Subscript implements ImplicitlyCopyable {
     readonly value: Id<Expression>;
     readonly index: Id<Expression>;
@@ -118,10 +130,10 @@ export class Subscript implements ImplicitlyCopyable {
 // `pointer[]`, the place behind a pointer.
 export class Load implements ImplicitlyCopyable {
     readonly pointer: Id<Expression>;
-    // Whether the pointer allows a change.
-    readonly change: boolean;
+    // Only a borrowed pointer can replace a loan of its pointee. Null denotes an owner.
+    readonly change: boolean | null;
 
-    constructor(pointer: Id<Expression>, change: boolean) {
+    constructor(pointer: Id<Expression>, change: boolean | null) {
         this.pointer = pointer;
         this.change = change;
     }
@@ -153,4 +165,4 @@ export class TypeValue implements ImplicitlyCopyable {
 }
 
 export type Expression = Reference | Receiver | Intrinsic | TextLiteral | TruthLiteral | IntegerLiteral | FloatLiteral | AbsentLiteral | ListLiteral
-    | Invoke | Specialize | TypeValue | Unary | Binary | Choice | Take | Member | Load | Subscript | Named;
+    | Invoke | Specialize | TypeValue | Unary | Binary | Choice | Take | Member | Load | Subscript | ByteRange | Named;

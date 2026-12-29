@@ -10,10 +10,11 @@ import type { Expression } from "../../tree/expression.js";
 import { operatorEqual } from "../../tree/operator.js";
 import { If, type Statement } from "../../tree/statement.js";
 import { applied, runtimeCalls } from "./apply.js";
+import { nativeCode, nativeEnd } from "../types/callbacks.js";
 import { codeName } from "../types/dispatch.js";
 import { ending } from "../releases/ending.js";
 import { objectName, captureCount, captureName, captureSlot, environmentType } from "../types/environment.js";
-import { binary, type ExpressionId, integer, load, member } from "../frame/expression.js";
+import { binary, type ExpressionId, integer, load, member, method0 } from "../frame/expression.js";
 import type { Step } from "../releases/stepped.js";
 import { valueType } from "../types/typing.js";
 
@@ -68,8 +69,30 @@ function environment(step: mut<Step>, statements: mut<IdList<Statement>>, id: Cl
         const pointer = applied(step.link, runtimeKnown, form, from);
         const all = load(step.link.tree, pointer, true);
         const field = member(step.link.tree, all, captureName(position));
-        step.end(statements, type, field);
+        if (step.link.layout.environments.once(id)) {
+            const present = method0(step.link.tree, field, "there");
+            let inside = new IdList<Statement>();
+            if (numbered) {
+                // Keep the address stable until the release stack frees the block.
+                const at = method0(step.link.tree, field, "at");
+                step.end(inside, type, at);
+            } else {
+                const value = method0(step.link.tree, field, "take");
+                const end = ending(step.link, type, value, step.loop);
+                inside.append(step.link.tree.addStatement(end));
+            }
+            const guard = new If(present, step.link.tree.block(inside), null);
+            statements.append(step.link.tree.addStatement(guard));
+        } else step.end(statements, type, field);
     }
+}
+
+function branch(step: mut<Step>, result: mut<IdList<Statement>>, number: uint32, inside: IdList<Statement>): void {
+    const code = part(step, codeName);
+    const wanted = integer(step.link.tree, number);
+    const test = binary(step.link.tree, operatorEqual, code, wanted);
+    const yes = step.link.tree.block(inside);
+    result.append(step.link.tree.addStatement(new If(test, yes, null)));
 }
 
 // The step of a function type or of an interface: one branch for each object in a block.
@@ -87,11 +110,14 @@ export function hidden(step: mut<Step>): IdList<Statement> {
             object(step, inside, concrete);
         }
         if (inside.count() === 0) continue;
-        const code = part(step, codeName);
-        const wanted = integer(step.link.tree, row.number);
-        const test = binary(step.link.tree, operatorEqual, code, wanted);
-        const yes = step.link.tree.block(inside);
-        result.append(step.link.tree.addStatement(new If(test, yes, null)));
+        branch(step, result, row.number, inside);
+    }
+    if (step.link.layout.outside.gives(step.type)) {
+        let inside = new IdList<Statement>();
+        const object = part(step, objectName);
+        const loop = step.link.layout.releaseLooped(step.type) ? step.loop : null;
+        nativeEnd(step.link, step.type, object, loop, inside);
+        branch(step, result, nativeCode, inside);
     }
     return move(result);
 }

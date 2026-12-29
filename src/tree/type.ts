@@ -1,3 +1,4 @@
+import { concat, decimal } from "../platform/format.js";
 import type { Id } from "@base/identity/id";
 import type { ImplicitlyCopyable, uint32 } from "@platform/core";
 import type { Binding } from "./binding.js";
@@ -37,9 +38,16 @@ class OriginName implements ImplicitlyCopyable {
     }
 }
 
+
 export type { OriginName };
 
 export const originRead = new OriginName("origin_r", "ImmOrigin");
+
+export function readOrigin(position: uint32): OriginName {
+    if (position === 0) return originRead;
+    return new OriginName(concat(originRead.name, decimal(position)), originRead.bound);
+}
+
 export const originChange = new OriginName("origin_m", "MutOrigin");
 
 // A function that is computed from types when the program is built, such as the number of words of a union.
@@ -72,24 +80,28 @@ export class Outcome implements ImplicitlyCopyable {
 }
 
 export class Parameter implements ImplicitlyCopyable {
+    defaultNone: boolean;
     readonly convention: Convention;
     readonly binding: Id<Binding>;
     readonly type: Id<Type>;
 
     constructor(convention: Convention, binding: Id<Binding>, type: Id<Type>) {
+        this.defaultNone = false;
         this.convention = convention;
         this.binding = binding;
         this.type = type;
     }
 }
 
-// The method's parameter run and outcome, with an explicit receiver for its thin function type.
+// A callable bound or a thin method address, with the leading argument separate.
 export class MethodType implements ImplicitlyCopyable {
+    readonly thin: boolean;
     readonly receiver: SignatureInput;
     readonly parameters: Run<Parameter>;
     readonly outcome: Outcome;
 
-    constructor(receiver: SignatureInput, parameters: Run<Parameter>, outcome: Outcome) {
+    constructor(receiver: SignatureInput, parameters: Run<Parameter>, outcome: Outcome, thin: boolean) {
+        this.thin = thin;
         this.receiver = receiver;
         this.parameters = parameters;
         this.outcome = outcome;
@@ -107,7 +119,34 @@ export class Associated implements ImplicitlyCopyable {
     }
 }
 
-export type TypeName = Associated | MethodType | Intrinsic | NumberName | CountName | TruthName | TextName | OriginName | ComputedName | Id<Binding>;
+export class TraitPair implements ImplicitlyCopyable {
+    readonly first: Id<Type>;
+    readonly second: Id<Type>;
+
+    constructor(first: Id<Type>, second: Id<Type>) {
+        this.first = first;
+        this.second = second;
+    }
+}
+
+// The lifetime of an optional or variant payload inside the method receiver.
+export class InteriorOrigin implements ImplicitlyCopyable {
+    readonly field: string;
+
+    readonly indirect: boolean;
+    readonly scheduled: boolean;
+
+    readonly arm: Id<Type> | null;
+
+    constructor(field: string, indirect: boolean, scheduled: boolean, arm: Id<Type> | null) {
+        this.scheduled = scheduled;
+        this.arm = arm;
+        this.field = field;
+        this.indirect = indirect;
+    }
+}
+
+export type TypeName = InteriorOrigin | TraitPair | Associated | MethodType | Intrinsic | NumberName | CountName | TruthName | TextName | OriginName | ComputedName | Id<Binding>;
 
 // A type of Mojo, such as `Int32` or `List[Int32]`. The inputs stand in brackets.
 export class Type implements ImplicitlyCopyable {

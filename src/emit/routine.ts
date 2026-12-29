@@ -1,16 +1,19 @@
+import { positionType } from "./values/position.js";
 import { raises } from "../layout/raising.js";
 import { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import type { InstanceId, InstanceKey } from "@core/storage/key";
 import type { Verified } from "@core/bodies/verified";
-import type { borrow, mut, uint32 } from "@platform/core";
+import { type borrow, is, type mut, type uint32 } from "@platform/core";
 import { attrCname, attrDeprecated, attrInline } from "@program/rows/attributes";
 import type { Program } from "@program/rows/program";
 import { kindNever } from "@types/domains/domains";
 import { ownedPassing, type TypeId } from "@types/rows/type-rows";
 import type { Layout } from "../layout/layout.js";
 import { runtimeFailure } from "../runtime/catalog.js";
-import { receiver } from "../tree/expression.js";
+import { ElementVariant } from "../selection/elements.js";
+import { reference } from "./frame/expression.js";
+import { receiver, Subscript } from "../tree/expression.js";
 import type { Block } from "../tree/block.js";
 import type { Run } from "../tree/run.js";
 import { Deprecation, Routine, RoutineLabels } from "../tree/routine.js";
@@ -19,12 +22,16 @@ import { Writer } from "./body.js";
 import { Frame, inputHeld } from "./frame/frame.js";
 import { Incoming, inputSlot } from "./slots/incoming.js";
 import type { Link } from "./frame/link.js";
-import { Plan } from "./slots/plan.js";
+import { type Plan, planBody } from "./slots/plan.js";
 import { Source } from "./frame/source.js";
 import { contentType } from "./types/typing.js";
 
 // The type of the result, or null if there is none. `output` is the one in the source.
 function given(frame: mut<Frame>, source: Source, output: TypeId): Id<Type> | null {
+    if (source.returnsPosition) {
+        const paths = frame.link.names.elements.positions.returns.paths(source.body);
+        return positionType(frame.link, paths);
+    }
     const result = source.code.body.result;
     if (result !== null) return contentType(frame.link, result.type, result.content);
     // Mojo has to know that nothing goes on after a call of a function that never returns.
@@ -43,25 +50,48 @@ export function writeStatements(frame: mut<Frame>, source: Source, plan: Plan): 
 }
 
 // The function of the output for a function of the program. `extra` are the inputs that the source does not have.
-export function instanceBody(link: mut<Link>, program: Program, layout: Layout, id: InstanceId, extra: IdList<Parameter>): Routine {
+export function instanceBody(link: mut<Link>, program: Program, layout: Layout, id: InstanceId, extra: IdList<Parameter> | ElementVariant): Routine {
     const code: borrow<Verified> = program.instance(id).code;
     let source = new Source(program, layout, code, layout.bodies.instance(id));
     const result = program.instance(id).signature.result;
     let frame = new Frame(link, code.body.slotCount());
+    if (is<ElementVariant>(extra)) {
+        if (extra.pair === null) source.returnPositions();
+        else source.elements = extra.pair;
+        return writeBody(frame, source, result, new IdList<Parameter>());
+    }
+    source.method = frame.link.gpu.device === null && frame.link.names.methods.name(id) !== null;
     return writeBody(frame, source, result, extra);
+}
+
+// The same input conventions serve ordinary functions and consuming producers.
+export function bindInputs(frame: mut<Frame>, source: Source, incoming: Incoming): void {
+    frame.loop = incoming.loop;
+    if (source.method) {
+        const self = frame.link.tree.expressions.add(receiver);
+        frame.settle(inputSlot(source, 0), self);
+    }
+    for (let position: uint32 = 0; position < incoming.bindings.count(); position += 1) {
+        const slot = inputSlot(source, source.method ? position + 1 : position);
+        const row = source.slot(slot);
+        const held = inputHeld(frame.link, row.type, row.content);
+        const name = incoming.bindings.at(position);
+        if (frame.link.tree.bindings.at(name).capture) frame.reads.append(name);
+        const owner = incoming.owner;
+        const elements = source.elements;
+        if (owner !== null && elements !== null && elements.projects(position)) {
+            const index = reference(frame.link.tree, name);
+            const value = frame.link.tree.expressions.add(new Subscript(owner, index));
+            frame.settle(slot, value);
+        } else frame.bind(slot, name, held);
+    }
 }
 
 // The function of the output for a body that does not wait. `output` is the type of its result in the source.
 export function writeBody(frame: mut<Frame>, source: mut<Source>, output: TypeId, extra: IdList<Parameter>): Routine {
-    const plan = new Plan(source);
+    const plan = planBody(source, frame.link);
     const incoming = new Incoming(frame.link, source, extra);
-    frame.loop = incoming.loop;
-    for (let position: uint32 = 0; position < incoming.bindings.count(); position += 1) {
-        const slot = inputSlot(source, position);
-        const row = source.slot(slot);
-        const held = inputHeld(frame.link, row.type, row.content);
-        frame.bind(slot, incoming.bindings.at(position), held);
-    }
+    bindInputs(frame, source, incoming);
     writeStatements(frame, source, plan);
     const body = frame.finish();
     const object = source.object;

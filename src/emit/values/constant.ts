@@ -1,34 +1,34 @@
 import { activeType } from "@program/types/type-contents";
 import { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
-import { AbsentConstant, AggregateConstant, CallableConstant, type Constant, type ConstantId, FilledConstant, PatternConstant, ScalarConstant,
+import { AbsentConstant, AggregateConstant, CallableConstant, type Constant, type ConstantId, FilledConstant, ScalarConstant,
     TextConstant } from "@core/storage/constant";
 import type { Run } from "@core/storage/run";
-import { domainBFloat16, domainFloat16, domainFloat32, NumericDomain } from "@names/declarations/standard";
+import { domainBFloat16, domainFloat16, domainFloat32, domainInt128, domainUInt128, NumericDomain } from "@names/declarations/standard";
 import { Error, is, move, type mut, type uint32 } from "@platform/core";
 import type { Program } from "@program/rows/program";
-import { floating, kindArray, kindBoolean, kindList, kindString, kindUnion } from "@types/domains/domains";
-import { signedInteger } from "@types/domains/numbers";
+import { floating, kindArray, kindBoolean, kindChar, kindList, kindString, kindUnion } from "@types/domains/domains";
+import { signedInteger, widthOf } from "@types/domains/numbers";
 import type { TypeId } from "@types/rows/type-rows";
 import type { Scalar } from "@types/domains/value";
-import { fieldAt } from "../../layout/class.js";
+import { packedInput } from "./packed.js";
+import { fieldAt, fieldName } from "../../layout/class.js";
 import { homeKept, homeStatic } from "../../layout/constant.js";
 import { loanForm } from "../../layout/loan.js";
-import { concat } from "../../platform/format.js";
-import { runtimeBfloatBits, runtimeHalfBits, runtimeChanged, runtimeInfinity32, runtimeInfinity64, runtimeLiteralpattern, runtimeNan32,
-    runtimeNan64 } from "../../runtime/catalog.js";
+import { runtimeBfloatBits, runtimeHalfBits, runtimeChanged, runtimeInfinity32, runtimeInfinity64, runtimeNan32, runtimeNan64 } from "../../runtime/catalog.js";
 import type { Binding } from "../../tree/binding.js";
 import { type Expression, Specialize } from "../../tree/expression.js";
 import { ConstantItem, FunctionItem } from "../../tree/item.js";
 import { absent, FloatLiteral, IntegerLiteral } from "../../tree/literal.js";
-import { operatorNegate } from "../../tree/operator.js";
+import { intrinsicInt128, intrinsicUInt128 } from "../../tree/intrinsic.js";
+import { operatorBitOr, operatorNegate, operatorShiftLeft } from "../../tree/operator.js";
 import { Routine } from "../../tree/routine.js";
 import { Return, type Statement } from "../../tree/statement.js";
-import { type Parameter, Outcome, TextName, type Type } from "../../tree/type.js";
+import { type Parameter, Outcome, type Type } from "../../tree/type.js";
 import { newObject, requireLoanType, runtimeCall, runtimeCalls, whichConstructor } from "../adapters/apply.js";
 import { widenValue } from "./arm.js";
 import { plainFunction } from "../types/dispatch.js";
-import { type ExpressionId, integer, invoke0, list, load, method0, method2, named, reference, text, truth, typeValue, unary } from "../frame/expression.js";
+import { binary, type ExpressionId, integer, invoke0, invoke1, list, load, method0, method2, named, reference, text, truth, typeValue, unary } from "../frame/expression.js";
 import type { Frame } from "../frame/frame.js";
 import type { Link } from "../frame/link.js";
 import { valueType } from "../types/typing.js";
@@ -52,7 +52,17 @@ function special(link: mut<Link>, single: boolean, high: uint32, low: uint32): E
 }
 
 function number(link: mut<Link>, domain: NumericDomain, high: uint32, low: uint32): ExpressionId {
-    if (!floating(domain)) return link.tree.expressions.add(new IntegerLiteral(high, low, signedInteger(domain)));
+    if (!floating(domain)) {
+        const signed = signedInteger(domain);
+        const width = widthOf(domain);
+        // Stored bits stop at the declared width. The decimal printer consumes signed pairs.
+        if (signed && width <= 32 && (low & (signBit >> (32 - width))) !== 0) {
+            const all: uint32 = 0xffff_ffff;
+            const extended = width === 32 ? low : low | (all << width);
+            return link.tree.expressions.add(new IntegerLiteral(0xffff_ffff, extended, true));
+        }
+        return link.tree.expressions.add(new IntegerLiteral(high, low, signed));
+    }
     if (domain.same(domainFloat16) || domain.same(domainBFloat16)) {
         const bits = integer(link.tree, low);
         return runtimeCall(link, domain.same(domainFloat16) ? runtimeHalfBits : runtimeBfloatBits, bits);
@@ -62,26 +72,32 @@ function number(link: mut<Link>, domain: NumericDomain, high: uint32, low: uint3
     return other === null ? link.tree.expressions.add(new FloatLiteral(high, low, single)) : other;
 }
 
-function scalar(link: mut<Link>, value: Scalar): ExpressionId {
-    const subject = value.kind.domain();
-    if (subject !== null) return number(link, subject, value.bits.high, value.bits.low);
-    if (value.kind.same(kindBoolean)) return truth(link.tree, value.bits.low !== 0);
-    throw new Error("Expected a number or a truth value");
+function wideInteger(link: mut<Link>, value: Scalar, signed: boolean): ExpressionId {
+    const bits = value.bits;
+    const type = link.plain(intrinsicUInt128);
+    const convert = typeValue(link.tree, type);
+    const upper = link.tree.expressions.add(new IntegerLiteral(bits.word0, bits.word1, false));
+    const lower = link.tree.expressions.add(new IntegerLiteral(bits.word2, bits.word3, false));
+    const high = invoke1(link.tree, convert, upper);
+    const low = invoke1(link.tree, convert, lower);
+    const shift = integer(link.tree, 64);
+    const top = binary(link.tree, operatorShiftLeft, high, shift);
+    const word = binary(link.tree, operatorBitOr, top, low);
+    if (!signed) return word;
+    const destination = link.plain(intrinsicInt128);
+    const cast = typeValue(link.tree, destination);
+    return invoke1(link.tree, cast, word);
 }
 
-// literalpattern["a+", "i"](), whose table is computed while the program is built.
-function literalPattern(link: mut<Link>, pattern: PatternConstant): ExpressionId {
-    const value = pattern.value;
-    const flags = concat(value.flags.ignoresCase ? "i" : "", concat(value.flags.everyLine ? "m" : "", value.flags.dotAll ? "s" : ""));
-    let types = new IdList<Type>();
-    const first = link.plain(new TextName(value.text));
-    types.append(first);
-    const second = link.plain(new TextName(flags));
-    types.append(second);
-    const run = link.tree.types.run(types);
-    const callee = link.runtime(runtimeLiteralpattern);
-    const special = link.tree.expressions.add(new Specialize(callee, run));
-    return invoke0(link.tree, special);
+function scalar(link: mut<Link>, value: Scalar): ExpressionId {
+    const subject = value.kind.domain();
+    if (subject !== null) {
+        if (subject.same(domainInt128) || subject.same(domainUInt128)) return wideInteger(link, value, subject.same(domainInt128));
+        return number(link, subject, value.bits.word2, value.bits.word3);
+    }
+    if (value.kind.same(kindChar)) return integer(link.tree, value.bits.word3);
+    if (value.kind.same(kindBoolean)) return truth(link.tree, value.bits.word3 !== 0);
+    throw new Error("Expected a scalar constant");
 }
 
 // A static operand has one spelling in the module. Taking its value still gives the reader its own copy.
@@ -106,7 +122,6 @@ export function constantValue(link: mut<Link>, program: Program, id: ConstantId)
         const number = link.names.callables.constant(id);
         return plainFunction(link, constant.type, number);
     }
-    if (is<PatternConstant>(constant)) return literalPattern(link, constant);
     throw new Error("A body of an instance has a constant of a template");
 }
 
@@ -145,7 +160,6 @@ export function constantLoan(frame: mut<Frame>, program: Program, id: ConstantId
     const row = program.value(id);
     if (is<AggregateConstant>(row)) requireLoanType(frame.link, row.type, type);
     else if (is<FilledConstant>(row)) requireLoanType(frame.link, row.type, type);
-    else if (is<PatternConstant>(row)) requireLoanType(frame.link, row.type, type);
     const home = frame.link.layout.bits.home(program, id);
     if (home.same(homeKept)) {
         const known = frame.link.knownValue(id);
@@ -213,8 +227,9 @@ function aggregate(link: mut<Link>, program: Program, constant: AggregateConstan
         const field = fieldAt(program, constant.type, position);
         const part = program.at(constant.components, position);
         if (!field.content.owned()) throw new Error("Expected a constant without a loan");
-        const value = constantValue(link, program, part);
-        fields.append(whole === null ? named(link.tree, field.name, value) : value);
+        const given = constantValue(link, program, part);
+        const value = whole === null ? packedInput(link, constant.type, position, given) : given;
+        fields.append(whole === null ? named(link.tree, fieldName(program, constant.type, field.name), value) : value);
     }
     return newObject(link, constant.type, move(fields));
 }

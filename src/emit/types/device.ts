@@ -15,7 +15,7 @@ import { absent } from "../../tree/literal.js";
 import { operatorEqual, operatorIsNot } from "../../tree/operator.js";
 import { applied2 } from "../adapters/apply.js";
 import { copiedArm, noArm } from "../values/arm.js";
-import { fieldAt } from "../../layout/class.js";
+import { fieldAt, fieldName } from "../../layout/class.js";
 import { Binding } from "../../tree/binding.js";
 import { Choice, type Expression, Subscript } from "../../tree/expression.js";
 import { copyBits, copyWritten, type Method, StructField, StructForm, StructItem } from "../../tree/item.js";
@@ -23,6 +23,7 @@ import { Associated, CountName, type Type } from "../../tree/type.js";
 import { binary, type ExpressionId, integer, invoke, invoke1, list, member, method2, typeValue } from "../frame/expression.js";
 import type { Link } from "../frame/link.js";
 import { deviceUnion } from "./variant.js";
+import { nativeChoice, testChoice } from "../values/choice.js";
 import { arm as selected, Spot } from "../values/place.js";
 import { typeOf1, typeOf2, valueType } from "./typing.js";
 
@@ -61,6 +62,11 @@ export function deviceForm(link: mut<Link>, type: TypeId): Id<Type> {
     const known = link.gpu.forms.lookup(type.position, 0);
     if (known !== null) return new Id<Type>(known);
     const host = valueType(link, type);
+    // Packed Plain classes must have exactly the host storage and stride.
+    if (link.program.packed(type) !== null) {
+        link.gpu.markPacked(host.position);
+        return host;
+    }
     const layout = link.program.classLayout(type);
     if (layout !== null && layout.form.encoded) {
         const form = link.plain(new Associated(host, "DeviceType"));
@@ -86,7 +92,7 @@ export function deviceForm(link: mut<Link>, type: TypeId): Id<Type> {
         const device = deviceForm(link, field.type);
         if (!device.same(original)) changed = true;
         if (link.gpu.needsPacking(device.position)) packed = true;
-        fields.append(link.tree.fields.add(new StructField(field.name, device)));
+        fields.append(link.tree.fields.add(new StructField(fieldName(link.program, type, field.name), device)));
     }
     if (!changed) {
         link.gpu.markPacked(host.position);
@@ -167,14 +173,14 @@ function alternative(link: mut<Link>, launch: KernelLaunch, at: Projection, spot
         const no = invoke1(link.tree, make, none);
         return link.tree.expressions.add(new Choice(test, yes, no));
     }
-    const tag = member(link.tree, value, "tag");
+    const tag = nativeChoice(link, type) ? null : member(link.tree, value, "tag");
     const empty = noArm(link);
     let result = invoke1(link.tree, make, empty);
     for (let i = link.program.types.memberCount(type); i > 0; i -= 1) {
         const arm = link.program.types.member(type, i - 1);
         if (absence(link.program, arm)) continue;
         const number = integer(link.tree, armTag(link.program, arm));
-        const test = binary(link.tree, operatorEqual, tag, number);
+        const test = tag === null ? testChoice(link, type, value, arm) : binary(link.tree, operatorEqual, tag, number);
         const part = selected(link, spot, arm);
         const child = at.part(link, launch, arm.position);
         const item = encode(link, launch, child, part);
@@ -210,7 +216,7 @@ export function encode(link: mut<Link>, launch: KernelLaunch, at: Projection, sp
     let inputs = new IdList<Expression>();
     for (let i: uint32 = 0; i < fields.count; i += 1) {
         const field: Field = fieldAt(link.program, type, i);
-        const part = member(link.tree, value, field.name);
+        const part = member(link.tree, value, fieldName(link.program, type, field.name));
         const child = at.part(link, launch, i);
         inputs.append(encode(link, launch, child, new Spot(part, field.type, field.content)));
     }

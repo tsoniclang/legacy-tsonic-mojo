@@ -12,15 +12,16 @@ import { kindArray } from "@types/domains/domains";
 import { ownedPassing, type TypeId } from "@types/rows/type-rows";
 import { plainType } from "../../layout/shape.js";
 import { onlyArm } from "../../layout/union.js";
-import { runtimeFirstpart, runtimeForget, runtimeSecondpart, runtimeSkippedfrom, runtimeSkippedof, runtimeSpentlist, runtimeSplitcheck,
+import { runtimeEndgap, runtimeFirstpart, runtimeForget, runtimeSecondpart, runtimeSkippedfrom, runtimeSkippedof, runtimeSpentlist, runtimeSplitcheck,
     runtimeTailof, runtimeTakeelement, runtimeTakefrom } from "../../runtime/catalog.js";
 import { type Expression, Reference, Subscript } from "../../tree/expression.js";
 import { intrinsicUInt32 } from "../../tree/intrinsic.js";
 import { operatorGreater } from "../../tree/operator.js";
-import { Evaluate } from "../../tree/statement.js";
+import { Binding } from "../../tree/binding.js";
+import { Destructure, Evaluate, Inferred } from "../../tree/statement.js";
 import { runtimeCall, runtimeCall2, runtimeCalls } from "../adapters/apply.js";
 import { maybeValue } from "../values/arm.js";
-import { binary, type ExpressionId, integer, list } from "../frame/expression.js";
+import { binary, type ExpressionId, integer, list, method0, reference } from "../frame/expression.js";
 import { type Frame, literal, Result } from "../frame/frame.js";
 import { counted, viewed } from "../adapters/view.js";
 import { deviceSplit } from "../adapters/slice.js";
@@ -37,13 +38,36 @@ function typeOf(source: Source, value: Taken): TypeId {
     return source.slot(value).type;
 }
 
-// var one = value; a = takefrom(one.a); b = takefrom(one.b); forget(one^). If all parts are numbers, they are read, and nothing is moved.
+// One call consumes the receiver. The tuple never becomes an addressable owner.
+function transfer(frame: mut<Frame>, source: Source, variables: Variables, operation: Unpack, object: ExpressionId, name: string): void {
+    const call = method0(frame.link.tree, object, name);
+    let outputs = new IdList<Binding>();
+    for (let i: uint32 = 0; i < operation.parts.count; i += 1) outputs.append(frame.link.tree.bindings.add(new Binding(null)));
+    if (outputs.count() === 1) frame.statement(new Inferred(outputs.at(0), call, false));
+    else {
+        const names = frame.link.tree.bindings.run(outputs);
+        frame.statement(new Destructure(names, call));
+    }
+    for (let i: uint32 = 0; i < operation.parts.count; i += 1) {
+        const slot = source.code.body.at(operation.parts, i);
+        const row = source.slot(slot);
+        const place = reference(frame.link.tree, outputs.at(i));
+        const part = row.content.owned() ? movedOut(frame.link, row.type, place) : place;
+        give(frame, source, variables, slot, new Result(part, false));
+    }
+}
+
+// Plain fields are reads. A separate release plan still owns the shell.
 function fields(frame: mut<Frame>, source: Source, variables: Variables, operation: Unpack): void {
     const type = typeOf(source, operation.value);
     const form = valueType(frame.link, type);
     const value = taken(frame, source, operation.value);
+    const name = frame.link.gpu.device === null ? frame.link.names.methods.transfer(type) : null;
+    if (name !== null) return transfer(frame, source, variables, operation, value, name);
     const object = frame.keep(value, form);
-    let empties = false;
+    // A register-passable callable is read by value. Its enclosing planned
+    // record still has to be consumed once its parts have been handed off.
+    let empties = frame.link.layout.releasing.has(type);
     for (let position: uint32 = 0; position < operation.parts.count; position += 1) {
         const slot = source.code.body.at(operation.parts, position);
         const spot = field(frame.link, source, new Spot(object, type, ownedPassing), position);
@@ -114,8 +138,18 @@ function others(frame: mut<Frame>, source: Source, variables: Variables, ranges:
     for (let i: uint32 = 0; i < ranges.count(); i += 1) {
         const row = ranges.at(i);
         const target = row.destination;
-        if (target === null) continue;
         const after = row.after;
+        if (target === null) {
+            // A named slot or an explicit skipped owner has its own end.
+            if ((after !== null && after === row.first) || elements.plain || frame.link.layout.releasing.requiresPlan(elements.element)) continue;
+            let inputs = new IdList<Expression>();
+            inputs.append(elements.view(frame));
+            inputs.append(integer(frame.link.tree, row.first));
+            if (after !== null) inputs.append(integer(frame.link.tree, after));
+            const end = runtimeCalls(frame.link, runtimeEndgap, inputs);
+            frame.statement(new Evaluate(end, true));
+            continue;
+        }
         if (after !== null && after !== row.first) {
             bounds.append(integer(frame.link.tree, row.first));
             bounds.append(integer(frame.link.tree, after));

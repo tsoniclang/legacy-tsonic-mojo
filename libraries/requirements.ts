@@ -11,10 +11,10 @@ function valid(text: string, digits: boolean): boolean {
     let at = text.start;
     while (at.code !== null) {
         const c = at.code ?? 0;
-        if (c < "0".code || c > "9".code) {
+        if (c < char("0").code || c > char("9").code) {
             if (digits) return false;
-            if (!(c >= "a".code && c <= "z".code || c >= "A".code && c <= "Z".code
-                || c === "_".code || c === ".".code || c === "-".code)) return false;
+            if (!(c >= char("a").code && c <= char("z").code || c >= char("A").code && c <= char("Z").code
+                || c === char("_").code || c === char(".").code || c === char("-").code)) return false;
         }
         at = at.next() ?? at;
     }
@@ -30,8 +30,8 @@ function numeric(parts: string[]): boolean {
 function component(left: string, right: string): int32 {
     let a = left.start;
     let b = right.start;
-    while ((a.code ?? 0) === "0".code) a = a.next() ?? a;
-    while ((b.code ?? 0) === "0".code) b = b.next() ?? b;
+    while ((a.code ?? 0) === char("0").code) a = a.next() ?? a;
+    while ((b.code ?? 0) === char("0").code) b = b.next() ?? b;
     let difference: int32 = 0;
     while (a.code !== null && b.code !== null) {
         const x = a.code ?? 0;
@@ -101,11 +101,12 @@ function collect(file: string, needed: mut<Map<string, string>>): string | null 
     return null;
 }
 
-export function requirements(folders: string[], installed: Installation): string | null {
+export function requirements(folders: string[], installed: Installation, inputs: mut<string[]>): string | null {
     let needed = new Map<string, string>();
     for (const folder of folders) {
         const file = join(folder, "pixi.toml");
         if (!existsSync(file)) continue;
+        inputs.add(file);
         const problem = collect(file, needed);
         if (problem !== null) return problem;
     }

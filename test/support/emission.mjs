@@ -19,12 +19,15 @@ export async function localCases() {
 // Links with invented names for the functions and classes without a body.
 function linkAll(options, program) {
     const used = linkBoundary(program, options), linked = new Set(used);
-    for (const { id, fails, declaringClass, constructs, name } of api.externals(program)) {
+    for (const { id, fails, declaringClass, constructs, name, inputs } of api.externals(program)) {
         if (linked.has(id)) continue;
         linked.add(id);
         if (id === turn) { linkTurn(options); continue; }
         api.linkFunction(options, id, "native", declaringClass ?? "", constructs ? "__init__" : name);
         api.linkNeeds(options, fails, false, "");
+        for (const [index, input] of inputs.entries()) {
+            if (input.type === "DeviceCallback") api.linkCallback(options, index, "native", "DeviceCallback");
+        }
     }
     for (const { id, name } of api.externalClasses(program)) if (!used.has(id)) api.linkClass(options, id, "native", name);
     return used;
@@ -39,13 +42,19 @@ function emitted(program, positions) {
     return { project: { ...project, files: boundaryFiles(project.files, used) }, diagnostic };
 }
 
+export function signatureOutcome(source) {
+    return outcomeOf(api, api.checkSource(build(api, projectOf({ source, library: true }))));
+}
+
 // The projects of an accepted case. A target refuses two functions with one name in one output, so the second one has an output of
 // its own.
 export function projectsOf(content) {
-    const result = api.checkSource(build(api, targetFiles(projectOf(content)))), { program } = result;
+    const source = targetFiles(projectOf(content));
+    const result = api.checkSource(build(api, source)), { program } = result;
     if (program === null) throw new Error("The case is refused: " + JSON.stringify(outcomeOf(api, result).refused.map(row => [row.code, row.reason])));
     // An application has its main. A library with no entries must refuse an empty selection.
-    const rounds = content.library ? entryGroups(api.programEntries(program), content.accepted) : [[]];
+    const entries = api.programEntries(program);
+    const rounds = content.library ? entryGroups(entries, content.accepted) : [[]];
     if (rounds.length === 0 && emitted(program, []).diagnostic?.code !== "MOJO_EXPORT") {
         throw new Error("A library without an entry is not refused");
     }
@@ -55,17 +64,22 @@ export function projectsOf(content) {
         return project;
     });
     const outside = [...api.externals(program), ...api.externalClasses(program)];
-    return { projects, linked: outside.some(({ id }) => id !== turn && !id.startsWith("boundary#")) };
+    // The call adapter selects names on the first root only. The same name on another root is a different entry.
+    const [instance, module] = source.roots[0];
+    const root = api.programModules(program).findIndex(row => row.instance === instance && row.module === module);
+    const calls = new Set(content.calls?.map(row => row.call));
+    const missing = entry => entry.root !== root || !calls.has(entry.name);
+    const hold = projects.filter((_, i) => !content.calls || rounds[i].some(position => missing(entries[position])));
+    return { projects, hold, linked: outside.some(({ id }) => id !== turn && !id.startsWith("boundary#")) };
 }
 
-// Every accepted case whose name begins so: { name, projects, called, linked } or { name, failed }. There are no projects for a library
-// without an entry. `called` says whether the case has calls, and `linked` whether it needs a native file.
+// Hold every export of an uncovered selection. Stand-in links allow emission only.
 export async function* emittedCases(start = "") {
     for (const { name, content } of [...await readCases(), ...await localCases()]) {
         if (content.accepted === undefined || !name.startsWith(start)) continue;
         try {
-            const { projects, linked } = projectsOf({ ...content, name });
-            yield { name, projects, linked, called: content.calls !== undefined };
+            const { projects, hold, linked } = projectsOf({ ...content, name });
+            yield { name, projects, hold, linked, called: content.calls !== undefined };
         } catch (error) {
             yield { name, failed: error.stack.split("\n").slice(0, 4).map(line => line.trim()).join(" < ") };
         }

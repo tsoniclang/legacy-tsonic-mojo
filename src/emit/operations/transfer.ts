@@ -1,40 +1,30 @@
 import { Id } from "@base/identity/id";
-import { IdList } from "@base/identity/list";
 import { ArmStep } from "@core/storage/place";
 import { CaptureSlot, type Slot } from "@core/storage/slot";
 import { Borrow, Copy, Move, type Transfer, Write } from "@core/operations/transfer";
-import { Error, is, type mut, type uint32 } from "@platform/core";
-import { kindPosition, kindString } from "@types/domains/domains";
+import { Error, is, type mut } from "@platform/core";
+import { kindString } from "@types/domains/domains";
 import { ownedPassing, type TypeId } from "@types/rows/type-rows";
 import { loanForm } from "../../layout/loan.js";
 import { plainType } from "../../layout/shape.js";
-import { onlyArm, tagged } from "../../layout/union.js";
-import { runtimeFillplace, runtimeTakearm, runtimeTakeOption } from "../../runtime/catalog.js";
-import { Assign, Evaluate, Protect, type Statement } from "../../tree/statement.js";
-import { applied, requireLoanType, runtimeCall, runtimeCall2 } from "../adapters/apply.js";
-import { copiedArm, inUnion } from "../values/arm.js";
-import { type ExpressionId, method0, method1 } from "../frame/expression.js";
+import { tagged } from "../../layout/union.js";
+import { runtimeFillplace } from "../../runtime/catalog.js";
+import { Assign, Evaluate, type Statement } from "../../tree/statement.js";
+import { requireLoanType, runtimeCall2 } from "../adapters/apply.js";
+import { armOut, copiedArm, inUnion } from "../values/arm.js";
+import { type ExpressionId, invoke1, method0, method1, typeValue } from "../frame/expression.js";
 import { type Frame, heldAs, holding, literal, Result } from "../frame/frame.js";
 import type { Link } from "../frame/link.js";
+import type { Scopes } from "../control/scope.js";
+import type { Plan } from "../slots/plan.js";
 import { occupied } from "../slots/access.js";
 import { followed, movedOut, onward, still } from "../slots/moved.js";
 import { assign, forStorage, give, lendInput, taken, whole } from "../slots/operand.js";
+import { updatePart } from "../values/packed.js";
 import { lentSpot, placeSpot, placeUntil, Spot } from "../values/place.js";
 import type { Source } from "../frame/source.js";
-import { armType, contentType } from "../types/typing.js";
+import { contentType } from "../types/typing.js";
 import type { Variables } from "../slots/variable.js";
-
-// The value of an arm out of its union, which is gone afterwards.
-function armOut(link: mut<Link>, union: TypeId, arm: TypeId, value: ExpressionId): ExpressionId {
-    let inside = value;
-    if (onlyArm(link.program, union) !== null) inside = runtimeCall(link, runtimeTakeOption, value);
-    else {
-        const parts = method0(link.tree, value, "open");
-        const type = armType(link, arm);
-        inside = applied(link, runtimeTakearm, type, parts);
-    }
-    return link.layout.boxes.has(arm) ? method0(link.tree, inside, "take") : inside;
-}
 
 // What a `Move` takes out of its place.
 function moved(frame: mut<Frame>, source: Source, operation: Move): ExpressionId {
@@ -47,7 +37,7 @@ function moved(frame: mut<Frame>, source: Source, operation: Move): ExpressionId
     const before = is<ArmStep>(last) ? armBefore(frame, source, operation) : null;
     if (before !== null && is<ArmStep>(last)) return armOut(frame.link, before.type, last.type, before.value);
     const spot = placeSpot(frame, source, operation.place);
-    return movedOut(frame.link, spot.type, spot.value);
+    return spot.packed !== null ? spot.value : movedOut(frame.link, spot.type, spot.value);
 }
 
 // The whole union around an arm that is moved out, as a value. Null if the arm can be read where it is.
@@ -73,7 +63,7 @@ export function copied(link: mut<Link>, type: TypeId, value: ExpressionId): Expr
     if (plainType(link.program, type)) return value;
     // A place without a name in the source is moved by what takes the value, so the copy is written.
     const given = onward(link, type, value);
-    if ((kind.same(kindString) || kind.same(kindPosition)) && given.same(value)) return value;
+    if (kind.same(kindString) && given.same(value)) return value;
     return method0(link.tree, value, "copy");
 }
 
@@ -99,10 +89,13 @@ function write(frame: mut<Frame>, source: Source, variables: Variables, operatio
     const place = source.place(operation.place);
     const root = place.root;
     if (is<Id<Slot>>(root) && place.steps.count === 0) {
+        if (is<Id<Slot>>(operation.value) && source.forwardsPosition(operation.value)) return;
+        if (source.named(root) !== null || frame.link.names.elements.positions.landing(source.body, root) !== null) return;
         const row = source.slot(root);
         const value = forStorage(frame, source, operation.value, row.type, row.content);
         // A capture is a slot behind a pointer. After the move there is no value for assignment to end.
-        if (row.content.owned() && frame.link.layout.releasing.has(row.type) && is<CaptureSlot>(row.role)) {
+        if (row.content.owned() && is<CaptureSlot>(row.role) &&
+            (frame.link.layout.releasing.requiresPlan(row.type) || !occupied(source.code, frame.current))) {
             const target = frame.variable(root);
             const filled = runtimeCall2(frame.link, runtimeFillplace, target, value);
             return frame.statement(new Evaluate(filled, true));
@@ -112,11 +105,15 @@ function write(frame: mut<Frame>, source: Source, variables: Variables, operatio
     }
     const target = placeSpot(frame, source, operation.place);
     const value = forStorage(frame, source, operation.value, target.type, target.content);
+    if (target.packed !== null) return put(frame, target, value);
     const made = is<Id<Slot>>(root) && source.object !== null && root.same(source.object);
     const staged = made && is<Id<Slot>>(root) && frame.space(root) !== null;
-    const empty = frame.link.layout.releasing.has(target.type) || (!occupied(source.code, frame.current) && !followed(frame.link.tree, target.value));
-    if (!target.content.owned() || (!staged && (made || !empty))) return put(frame, target, value);
-    // The place is empty: the plan has released what was there. An assignment of Mojo would release it once more.
+    // A retained end uses prepared. Otherwise leave automatic storage to
+    // assignment. A manual union on a proven empty arm has no destructor.
+    const first = !occupied(source.code, frame.current);
+    const direct = first ? !staged && (made || followed(frame.link.tree, target.value))
+        : !frame.link.layout.releasing.requiresPlan(target.type);
+    if (!target.content.owned() || direct) return put(frame, target, value);
     const filled = runtimeCall2(frame.link, runtimeFillplace, target.value, value);
     frame.statement(new Evaluate(filled, true));
 }
@@ -125,6 +122,17 @@ function write(frame: mut<Frame>, source: Source, variables: Variables, operatio
 export function put(frame: mut<Frame>, target: Spot, value: ExpressionId): void {
     const held = heldAs(frame.link, target.type, target.content);
     const type = contentType(frame.link, target.type, target.content);
+    const path = target.packed;
+    if (path !== null) {
+        const whole = path.whole;
+        if (whole === null) {
+            const call = updatePart(frame.link, path, type, value);
+            return frame.statement(new Evaluate(call, true));
+        }
+        const make = typeValue(frame.link.tree, whole);
+        const packed = invoke1(frame.link.tree, make, value);
+        return assign(frame, path.root, packed, whole, true);
+    }
     const place = holding(frame.link, target.value, held);
     const given = holding(frame.link, value, held);
     const moves = !still(frame.link.program, target.type);
@@ -132,7 +140,6 @@ export function put(frame: mut<Frame>, target: Spot, value: ExpressionId): void 
 }
 
 export function transfer(frame: mut<Frame>, source: Source, variables: Variables, operation: Transfer): void {
-    if (is<Write>(operation)) return write(frame, source, variables, operation);
     if (is<Move>(operation)) {
         const value = moved(frame, source, operation);
         const late = frame.late;
@@ -141,6 +148,7 @@ export function transfer(frame: mut<Frame>, source: Source, variables: Variables
     if (is<Copy>(operation)) return copy(frame, source, variables, operation);
     if (!is<Borrow>(operation) || source.named(operation.result) !== null) return;
     const value = lend(frame, source, operation);
+    if (frame.link.names.elements.loan(source.body, operation.result)) return frame.settle(operation.result, value);
     const late = frame.late;
     give(frame, source, variables, operation.result, new Result(value, late));
 }
@@ -148,9 +156,15 @@ export function transfer(frame: mut<Frame>, source: Source, variables: Variables
 function copy(frame: mut<Frame>, source: Source, variables: Variables, operation: Copy): void {
     if (source.named(operation.result) !== null) return;
     const spot = placeSpot(frame, source, operation.place);
+    if (spot.packed !== null) return give(frame, source, variables, operation.result, new Result(spot.value, false));
     const spare = source.spare(frame.current, operation.result);
-    if (spare && (!source.nested(operation.result) || !frame.late)) {
-        return lendInput(frame, source, variables, operation.result, spot.value);
+    // A scalar module constant has no native storage for a ref binding.
+    const root = source.place(operation.place).root;
+    const immediate = !is<Id<Slot>>(root) && plainType(source.program, spot.type);
+    if (spare && !immediate && (!source.nested(operation.result) || !frame.late)) {
+        const read = lendInput(frame, source, operation.result, spot.value);
+        if (read !== null) give(frame, source, variables, operation.result, new Result(read, true));
+        return;
     }
     const owned = source.slot(operation.result).content.owned();
     const value = spare || !owned ? spot.value : copyOf(frame.link, spot);
@@ -158,9 +172,22 @@ function copy(frame: mut<Frame>, source: Source, variables: Variables, operation
     give(frame, source, variables, operation.result, new Result(value, late));
 }
 
-// Replaces an owner with a planned release: the new value, the release of the old one, the store. If the release can fail, the
-// store runs all the same.
-export function replace(frame: mut<Frame>, source: Source, operation: Write, released: IdList<Statement>, throws: boolean): void {
+export function store(frame: mut<Frame>, source: Source, plan: Plan, scopes: mut<Scopes>, operation: Write): void {
+    const id = frame.current;
+    if (occupied(source.code, id) && scopes.endsOld(id)) {
+        // A failing preparation uses its own edge. The old end has a different
+        // route, including Install before any remaining owner can be ended.
+        const store = prepared(frame, source, operation);
+        scopes.close(frame);
+        const statement = frame.link.tree.addStatement(store);
+        return scopes.replace(frame, id, statement);
+    }
+    write(frame, source, plan.variables, operation);
+    scopes.replace(frame, id, null);
+}
+
+// Hold the input once. Both Install paths refer to this same binding.
+function prepared(frame: mut<Frame>, source: Source, operation: Write): Statement {
     const row = source.place(operation.place);
     const type = contentType(frame.link, row.type, ownedPassing);
     const given = taken(frame, source, operation.value);
@@ -176,13 +203,5 @@ export function replace(frame: mut<Frame>, source: Source, operation: Write, rel
         const known = row.steps.count === 0 || (is<Id<Slot>>(root) && source.object !== null && root.same(source.object));
         store = known && followed(frame.link.tree, target.value) ? new Assign(target.value, value) : new Evaluate(runtimeCall2(frame.link, runtimeFillplace, target.value, value), true);
     }
-    if (!throws) {
-        for (let position: uint32 = 0; position < released.count(); position += 1) frame.include(released.at(position));
-        return frame.statement(store);
-    }
-    let last = new IdList<Statement>();
-    last.append(frame.link.tree.addStatement(store));
-    const body = frame.link.tree.block(released);
-    const end = frame.link.tree.block(last);
-    frame.statement(new Protect(body, null, end));
+    return store;
 }

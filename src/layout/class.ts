@@ -1,10 +1,17 @@
+import type { PackedField } from "@core/storage/packed";
 import type { ClassLayout, Field } from "@core/storage/layout";
 import type { Run } from "@core/storage/run";
 import { type borrow, Error, type uint32 } from "@platform/core";
+import { startsAt } from "@platform/strings";
+import { concat } from "../platform/format.js";
 import type { Program } from "@program/rows/program";
 import { kindRecord } from "@types/domains/domains";
 import type { TypeId } from "@types/rows/type-rows";
 import { tagged } from "./union.js";
+
+export function rawPointer(layout: ClassLayout | null): boolean {
+    return layout !== null && (layout.form.runtime ?? "") === "pointer.Pointer";
+}
 
 // The fields of a class or a record, in the order of the struct.
 export function fieldRun(program: Program, type: TypeId): Run<Field> {
@@ -24,5 +31,15 @@ export function ownStruct(program: Program, type: TypeId): boolean {
     return layout !== null && layout.form.external === null;
 }
 
-// The field that gives an object without fields an address of its own.
-export const emptyField = "nothing";
+// Keep generated methods and their associated types distinct even when
+// the source uses our escape prefix. A provider owns its native spellings.
+export function fieldName(program: Program, type: TypeId, name: string): string {
+    if (name !== "copy" && name !== "release" && name !== "Error" && !startsAt(name, 0, "__") && !startsAt(name, 0, "field_")) return name;
+    return ownStruct(program, type) ? concat("field_", name) : name;
+}
+
+// §37. Even with a low cap the enclosing alignment and the whole
+// displacement can still permit the ordinary typed field at this offset.
+export function needsUnits(field: PackedField, outer: uint32): boolean {
+    return outer < field.natural || field.offset.word3 % field.natural !== 0;
+}

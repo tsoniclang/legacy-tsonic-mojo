@@ -8,7 +8,7 @@ import type { Item, Method, StructField } from "./item.js";
 import { Rows } from "./rows.js";
 import type { Deprecation } from "./routine.js";
 import { Run } from "./run.js";
-import type { Statement } from "./statement.js";
+import type { MatchCase, Statement } from "./statement.js";
 import type { Parameter, Type } from "./type.js";
 
 // One output module. Its items are printed in the order in which they were added.
@@ -18,6 +18,7 @@ export class Tree {
     parameters: Rows<Parameter>;
     fields: Rows<StructField>;
     methods: Rows<Method>;
+    cases: Rows<MatchCase>;
     types: Rows<Type>;
     private statements: Rows<Statement>;
     items: Rows<Item>;
@@ -29,6 +30,7 @@ export class Tree {
         this.parameters = new Rows<Parameter>();
         this.fields = new Rows<StructField>();
         this.methods = new Rows<Method>();
+        this.cases = new Rows<MatchCase>();
         this.types = new Rows<Type>();
         this.statements = new Rows<Statement>();
         this.items = new Rows<Item>();

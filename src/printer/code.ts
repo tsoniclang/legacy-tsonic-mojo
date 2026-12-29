@@ -5,7 +5,7 @@ import { Uint32Vector } from "@base/identity/uint32-vector";
 import { type borrow, Error, is, type mut, type uint32 } from "@platform/core";
 import type { Binding } from "../tree/binding.js";
 import type { Block } from "../tree/block.js";
-import { Binary, Choice, type Expression, Invoke, ListLiteral, Load, Member, Subscript, Named, Receiver, Reference, Specialize, Take, TypeValue,
+import { Binary, ByteRange, Choice, type Expression, Invoke, ListLiteral, Load, Member, Subscript, Named, Receiver, Reference, Specialize, Take, TypeValue,
     Unary } from "../tree/expression.js";
 import { Intrinsic } from "../tree/intrinsic.js";
 import type { Method, StructItem } from "../tree/item.js";
@@ -14,7 +14,7 @@ import { accessStrength, choiceStrength, orStrength } from "../tree/precedence.j
 import { decimal } from "../platform/format.js";
 import { type Deprecation, Routine } from "../tree/routine.js";
 import type { Run } from "../tree/run.js";
-import { Assign, Capturing, Inferred, Evaluate, If, Protect, Raise, Return, Variable, While, type Statement } from "../tree/statement.js";
+import { Assign, Capturing, Destructure, Inferred, Evaluate, For, If, Match, Protect, Raise, Return, Variable, While, type Statement } from "../tree/statement.js";
 import type { Tree } from "../tree/tree.js";
 import { floatText, integerText } from "./numbers.js";
 import { leftStrength, rightStrength, strength } from "./strength.js";
@@ -47,6 +47,7 @@ export class Code {
         if (is<Take>(row)) return row.place;
         if (is<Member>(row)) return row.value;
         if (is<Subscript>(row)) return row.value;
+        if (is<ByteRange>(row)) return row.value;
         if (is<Load>(row)) return row.pointer;
         return is<Choice>(row) ? row.yes : null;
     }
@@ -97,6 +98,13 @@ export class Code {
         }
         if (is<Take>(row)) return this.text.out.text("^");
         if (is<Load>(row)) return this.text.out.text("[]");
+        if (is<ByteRange>(row)) {
+            this.text.out.text("[byte=");
+            this.expression(row.start, 0);
+            this.text.out.text(":");
+            this.expression(row.end, 0);
+            return this.text.out.text("]");
+        }
         if (is<Subscript>(row)) {
             this.text.out.text("[");
             this.expression(row.index, 0);
@@ -162,11 +170,30 @@ export class Code {
         this.name(row.binding);
         this.text.out.text(": ");
         this.text.type(row.type);
+        if (row.defaultNone) this.text.out.text(" = None");
+    }
+
+    private captures(this: mut<Code>, reads: Run<Binding> | null): void {
+        if (reads === null) return this.text.out.text(" {var}");
+        this.text.out.text(" {");
+        for (let i: uint32 = 0; i < reads.count; i += 1) {
+            const input = this.tree.bindings.item(reads, i);
+            this.text.out.text("imm ");
+            this.name(input);
+            this.text.out.text(", ");
+        }
+        this.text.out.text("mut}");
     }
 
     // Everything of a function after its name. A function of a struct has `self` first.
-    routine(this: mut<Code>, routine: Routine, method: Method | null): void {
+    routine(this: mut<Code>, routine: Routine, method: Method | null, nested: Capturing | null): void {
         const mark = this.text.names.enter();
+        const generic = routine.generic;
+        if (generic !== null) {
+            this.text.out.text("[");
+            this.parameter(generic);
+            this.text.out.text("]");
+        }
         this.text.out.text("(");
         if (method !== null) {
             this.text.names.receiver(true);
@@ -187,6 +214,7 @@ export class Code {
         const labels = routine.labels;
         if (labels !== null && labels.symbol !== null) this.text.out.text(" abi(.c)");
         this.text.raises(routine.outcome.error);
+        if (nested !== null) this.captures(nested.reads);
         const value = routine.outcome.value;
         if (value !== null) {
             this.text.out.text(" -> ");
@@ -200,7 +228,6 @@ export class Code {
 
     // `@fieldwise_init` makes the constructor of a struct that has none.
     structure(this: mut<Code>, item: StructItem): void {
-        if (item.fields.count === 0) throw new Error("A class without fields has one byte");
         const labels = item.labels;
         if (labels !== null) {
             if (labels.message !== null) this.annotation("@deprecated(", labels.message);
@@ -222,6 +249,10 @@ export class Code {
         structHead(this.text, item.form);
         this.text.out.depth += 1;
         this.fields(item);
+        if (item.fields.count === 0 && item.methods.count === 0) {
+            this.text.out.line();
+            this.text.out.text("pass");
+        }
         for (let position: uint32 = 0; position < item.methods.count; position += 1) {
             this.text.out.text("\n");
             this.text.out.line();
@@ -229,7 +260,7 @@ export class Code {
             this.labels(method.routine);
             this.text.out.text("def ");
             this.text.out.text(method.name);
-            this.routine(method.routine, method);
+            this.routine(method.routine, method, null);
         }
         this.text.out.depth -= 1;
     }
@@ -295,6 +326,12 @@ export class Code {
             if (is<Variable>(row)) this.declare(row.binding);
             else if (is<Capturing>(row)) this.declare(row.binding);
             else if (is<Inferred>(row)) this.declare(row.binding);
+            else if (is<Destructure>(row)) {
+                for (let i: uint32 = 0; i < row.bindings.count; i += 1) {
+                    const binding = this.tree.bindings.item(row.bindings, i);
+                    this.declare(binding);
+                }
+            }
         }
         if (block.count === 0) {
             this.text.out.line();
@@ -317,8 +354,17 @@ export class Code {
         if (is<Capturing>(row)) {
             this.text.out.text("def ");
             this.name(row.binding);
-            this.text.out.text("() {var}:");
-            return this.block(row.body);
+            return this.routine(row.routine, null, row);
+        }
+        if (is<Destructure>(row)) {
+            this.text.out.text("var ");
+            for (let i: uint32 = 0; i < row.bindings.count; i += 1) {
+                if (i !== 0) this.text.out.text(", ");
+                const binding = this.tree.bindings.item(row.bindings, i);
+                this.name(binding);
+            }
+            this.text.out.text(" = ");
+            return this.expression(row.value, choiceStrength);
         }
         if (is<Inferred>(row)) {
             this.text.out.text(row.reference ? "ref " : "var ");
@@ -328,7 +374,19 @@ export class Code {
         }
         if (is<Variable>(row)) return this.variable(row);
         if (is<Assign>(row)) return this.assign(row);
+        if (is<Match>(row)) return this.cases(row);
         if (is<If>(row)) return this.branch(row);
+        if (is<For>(row)) {
+            const mark = this.text.names.enter();
+            this.declare(row.binding);
+            this.text.out.text("for ");
+            this.name(row.binding);
+            this.text.out.text(" in ");
+            this.expression(row.view, choiceStrength);
+            this.text.out.text(":");
+            this.block(row.body);
+            return this.text.names.leave(mark);
+        }
         if (is<While>(row)) return this.repeat(row);
         if (is<Return>(row)) return this.simple("return", row.value);
         if (is<Raise>(row)) return this.simple("raise", row.value);
@@ -379,7 +437,7 @@ export class Code {
     private branch(this: mut<Code>, first: If): void {
         let row = first;
         // Only a test that always holds is written as a literal.
-        this.text.out.text(is<TruthLiteral>(this.tree.expressions.at(first.test)) ? "comptime if " : "if ");
+        this.text.out.text(first.compileTime || is<TruthLiteral>(this.tree.expressions.at(first.test)) ? "comptime if " : "if ");
         while (true) {
             this.expression(row.test, choiceStrength);
             this.text.out.text(":");
@@ -388,13 +446,32 @@ export class Code {
             if (no === null) return;
             this.text.out.line();
             const only = no.count === 1 ? this.tree.statement(no, 0) : null;
-            if (only === null || !is<If>(only)) {
+            if (only === null || !is<If>(only) || only.compileTime !== first.compileTime) {
                 this.text.out.text("else:");
                 return this.block(no);
             }
             this.text.out.text("elif ");
             row = only;
         }
+    }
+
+    private cases(this: mut<Code>, cases: Match): void {
+        this.text.out.text("match ");
+        this.expression(cases.subject, choiceStrength);
+        this.text.out.text(":");
+        this.text.out.depth += 1;
+        for (let i: uint32 = 0; i < cases.cases.count; i += 1) {
+            const item = this.tree.cases.at(this.tree.cases.item(cases.cases, i));
+            this.text.out.line();
+            this.text.out.text("case ");
+            this.expression(item.key, choiceStrength);
+            this.text.out.text(":");
+            this.block(item.body);
+        }
+        this.text.out.line();
+        this.text.out.text("case _:");
+        this.block(cases.otherwise);
+        this.text.out.depth -= 1;
     }
 
     private protect(this: mut<Code>, row: Protect): void {

@@ -1,6 +1,5 @@
-# Numbers as text, and back. Whole numbers as text are `digits` in `text`.
+# Numbers as text. Whole numbers as text are `digits` in `text`.
 
-from std.math import isfinite
 from std.memory import bitcast
 
 # A shortest Float64 needs at most 17 significant digits. Leave room for the sign, point,
@@ -20,7 +19,7 @@ struct DecimalBuffer(Movable):
 
     def text(self) -> String:
         # The initialized prefix contains only ASCII digits and punctuation.
-        return String(StringSpan(unsafe_from_utf8=Span(self.bytes).unsafe_subspan(offset=0, length=self.count)))
+        return String(StringSpan(unsafe_from_utf8=Span(self.bytes)[:self.count]))
 
 
 def textof32(value: Float32) -> String:
@@ -37,18 +36,18 @@ def notation(text: String) -> String:
     """The digits are those of Mojo. The point and the exponent are written again."""
     var bytes = text.as_bytes()
     # The formatter supplies a nonempty magnitude after any sign.
-    var negative = bytes.unsafe_get(0) == 0x2D
+    var negative = bytes[0] == 0x2D
     var at = 1 if negative else 0
-    if bytes.unsafe_get(at) == 0x6E:
+    if bytes[at] == 0x6E:
         return "NaN"
-    if bytes.unsafe_get(at) == 0x69:
+    if bytes[at] == 0x69:
         return "-Infinity" if negative else "Infinity"
     var digits = DecimalBuffer()
     # The place of the point, counted from the first digit that is kept.
     var point = 0
     var behind = False
-    while at < len(bytes) and bytes.unsafe_get(at) != 0x65:
-        var byte = bytes.unsafe_get(at)
+    while at < len(bytes) and bytes[at] != 0x65:
+        var byte = bytes[at]
         at += 1
         if byte == 0x2E:
             behind = True
@@ -65,7 +64,7 @@ def notation(text: String) -> String:
 
 def _render(var digits: DecimalBuffer, point: Int, negative: Bool) -> String:
     # A formatted magnitude has a digit before any exponent.
-    while digits.count != 0 and digits.bytes.unsafe_get(digits.count - 1) == 0x30:
+    while digits.count != 0 and digits.bytes[digits.count - 1] == 0x30:
         digits.count -= 1
     var written = DecimalBuffer()
     if negative:
@@ -82,10 +81,10 @@ def _render(var digits: DecimalBuffer, point: Int, negative: Bool) -> String:
 def exponentof(text: String, start: Int) -> Int:
     var bytes = text.as_bytes()
     # The exponent follows a marker and contains digits after any sign.
-    var negative = bytes.unsafe_get(start) == 0x2D
+    var negative = bytes[start] == 0x2D
     var value = 0
     for at in range(start, len(bytes)):
-        var byte = bytes.unsafe_get(at)
+        var byte = bytes[at]
         if byte >= 0x30 and value <= len(bytes) + 1000:
             value = value * 10 + Int(byte - 0x30)
     return -value if negative else value
@@ -101,18 +100,18 @@ def withoutexponent(mut into: DecimalBuffer, digits: DecimalBuffer, point: Int):
         if i == point and point > 0:
             into.append(0x2E)
         # Only the significant prefix of the digit buffer is read.
-        into.append(digits.bytes.unsafe_get(i))
+        into.append(digits.bytes[i])
     for _ in range(digits.count, point):
         into.append(0x30)
 
 
 def withexponent(mut into: DecimalBuffer, digits: DecimalBuffer, exponent: Int):
     # Scientific notation has a leading digit and a counted suffix.
-    into.append(digits.bytes.unsafe_get(0))
+    into.append(digits.bytes[0])
     if digits.count > 1:
         into.append(0x2E)
         for i in range(1, digits.count):
-            into.append(digits.bytes.unsafe_get(i))
+            into.append(digits.bytes[i])
     into.append(0x65)
     into.append(UInt8(0x2D) if exponent < 0 else 0x2B)
     var size = abs(exponent)
@@ -121,89 +120,6 @@ def withexponent(mut into: DecimalBuffer, digits: DecimalBuffer, exponent: Int):
     if size >= 10:
         into.append(UInt8(0x30 + size // 10 % 10))
     into.append(UInt8(0x30 + size % 10))
-
-
-@always_inline
-def isdigit(byte: UInt8) -> Bool:
-    return byte >= 0x30 and byte <= 0x39
-
-
-def digitsfrom(text: String, start: Int) -> Int:
-    """The end of the digits that begin there."""
-    var bytes = text.as_bytes()
-    var at = start
-    # The scan stops at the byte count before reading.
-    while at < len(bytes) and isdigit(bytes.unsafe_get(at)):
-        at += 1
-    return at
-
-
-def signedfrom(text: String, start: Int) -> Int:
-    """The place behind a sign, if there is one."""
-    var bytes = text.as_bytes()
-    # The sign test first excludes the end position.
-    var signed = start < len(bytes) and (bytes.unsafe_get(start) == 0x2D or bytes.unsafe_get(start) == 0x2B)
-    return start + 1 if signed else start
-
-
-def parsenumber[D: DType](text: String) -> Optional[Scalar[D]]:
-    """The whole text as a number, or `None`: a sign, digits, for a float a fraction and an exponent. Also `None` if it does not fit."""
-    comptime if D.is_floating_point():
-        return parsefloat[D](text)
-    else:
-        return parsewhole[D](text)
-
-
-def parsewhole[D: DType](text: String) -> Optional[Scalar[D]]:
-    var bytes = text.as_bytes()
-    var start = signedfrom(text, 0)
-    if start == len(bytes) or digitsfrom(text, start) != len(bytes):
-        return None
-    # The accepted integer grammar guarantees digits after the optional sign.
-    var negative = bytes.unsafe_get(0) == 0x2D
-    # The largest size with this sign.
-    var limit = UInt64(Scalar[D].max)
-    if negative:
-        limit = limit + 1 if D.is_signed() else 0
-    var size: UInt64 = 0
-    for at in range(start, len(bytes)):
-        var digit = UInt64(bytes.unsafe_get(at) - 0x30)
-        if size > (limit - min(digit, limit)) // 10 or digit > limit:
-            return None
-        size = size * 10 + digit
-    return Scalar[D](0 - size if negative else size)
-
-
-def parsefloat[D: DType](text: String) -> Optional[Scalar[D]]:
-    var bytes = text.as_bytes()
-    var start = signedfrom(text, 0)
-    var at = digitsfrom(text, start)
-    if at == start:
-        return None
-    # The decimal cursor tests the end before inspecting punctuation.
-    if at < len(bytes) and bytes.unsafe_get(at) == 0x2E:
-        var fraction = digitsfrom(text, at + 1)
-        if fraction == at + 1:
-            return None
-        at = fraction
-    if at < len(bytes) and (bytes.unsafe_get(at) | 0x20) == 0x65:
-        var first = signedfrom(text, at + 1)
-        var exponent = digitsfrom(text, first)
-        if exponent == first:
-            return None
-        at = exponent
-    if at != len(bytes):
-        return None
-    comptime if D == DType.float16 or D == DType.bfloat16:
-        var bits = _positive16[D](text)
-        if bits == (0x7C00 if D == DType.float16 else 0x7F80):
-            return None
-        return bitcast[D](UInt16(bits | (0x8000 if bytes[0] == 0x2D else 0)))
-    try:
-        var value = Scalar[D](atof(text))
-        return value if isfinite(value) else Optional[Scalar[D]](None)
-    except:
-        return None
 
 
 # At most nine significant binary bits times 5**134 for a bfloat16
@@ -248,37 +164,6 @@ struct _Digits(Movable):
             self.count += 1
             carry //= 10
 
-    def __init__(out self, text: String):
-        """The sign and shape of the input have already been checked."""
-        self.digits = Array[UInt8, 100]()
-        self.count = 0
-        self.point = 0
-        var bytes = text.as_bytes()
-        var at = signedfrom(text, 0)
-        var behind = False
-        while at < len(bytes):
-            var byte = bytes[at]
-            at += 1
-            if byte == 0x2E:
-                behind = True
-            elif not isdigit(byte):
-                self.point += exponentof(text, at)
-                break
-            elif self.count == 0 and byte == 0x30:
-                self.point -= Int(behind)
-            else:
-                self.point += Int(not behind)
-                if self.count < 100:
-                    self.digits[self.count] = byte - 0x30
-                    self.count += 1
-                elif byte != 0x30:
-                    self.digits[99] = 1  # nonzero tail beyond the last possible midpoint digit
-        for i in range(self.count // 2):
-            var j = self.count - i - 1
-            var byte = self.digits[i]
-            self.digits[i] = self.digits[j]
-            self.digits[j] = byte
-
     def digit(self, n: Int) -> Int:
         return Int(self.digits[self.count - n - 1]) if n < self.count else 0
 
@@ -311,23 +196,6 @@ def _exact[D: DType](bits: Int, upper: Bool) -> _Digits:
     if upper:
         return _Digits(2 * digits + 1, power - 1)
     return _Digits(digits, power)
-
-
-def _positive16[D: DType](text: String) -> Int:
-    var digits = _Digits(text)
-    if digits.count == 0:
-        return 0
-    # Search the ordered encodings. The endpoint at infinity also handles overflow.
-    var low = 0
-    var high = 0x7C00 if D == DType.float16 else 0x7F80
-    while low < high:
-        var middle = (low + high) // 2
-        var side = digits.compare(_exact[D](middle, True))
-        if side > 0 or (side == 0 and middle % 2 != 0):
-            low = middle + 1
-        else:
-            high = middle
-    return low
 
 
 def _shortest[D: DType](bits: Int) -> _Digits:

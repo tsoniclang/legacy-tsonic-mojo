@@ -11,7 +11,7 @@ from .fault import Failure, report
 from .frame import headat, resumeone, settle
 from .inbox import InboxShare, Letter, Token
 from .poller import Poller
-from .pool import PoolShare
+from .pool import FinishedJob, PoolShare, retirethread
 from .task import Pending, Work
 
 trait Handler(Callback):
@@ -198,12 +198,12 @@ struct Loop(Movable, not Deinitable else "end the loop on its own thread"):
     # State numbers are nonnegative and the length test guards the slot.
     @always_inline
     def has(self, number: Int) -> Bool:
-        return number < len(self.made) and self.made.unsafe_ptr()[unsafe_offset=number] is not None
+        return number < len(self.made) and self.made[number] is not None
 
     @always_inline
     def at[T: AnyType](self, number: Int) -> Pointer[T, MutUnsafeAnyOrigin]:
         # Registration fixes T and fills this slot before lookup.
-        return self.made.unsafe_ptr()[unsafe_offset=number].unsafe_value().unsafe_bitcast[T]().unsafe_origin_cast[MutUnsafeAnyOrigin]()
+        return self.made[number].value().unsafe_bitcast[T]().unsafe_origin_cast[MutUnsafeAnyOrigin]()
 
     @no_inline
     def fill[T: Deinitable & Movable](mut self, number: Int, make: def() thin -> T):
@@ -268,6 +268,11 @@ struct Loop(Movable, not Deinitable else "end the loop on its own thread"):
         var token = self.begin(waitstime)
         self.schedule(token, nanoseconds)
         return Pending[NoneType](NoneType(), token)
+
+    def submit[J: FinishedJob](mut self, var job: J):
+        if not self.pool:
+            self.pool = PoolShare()
+        self.pool.value().submit(job^)
 
     def work[W: Work](mut self, var work: W) -> Pending[W.Result]:
         """Runs the work on a thread of the pool."""
@@ -590,7 +595,10 @@ def endprogram(var loop: Loop, var previous: Optional[Failure] = None):
     try:
         loop^.end()
     except failure:
-        return report(failure)
+        previous = failure^
+    var last = retirethread()
+    if last:
+        return report(last.value())
     if previous:
         return report(previous.value())
     if status is not None and status.value() != 0:

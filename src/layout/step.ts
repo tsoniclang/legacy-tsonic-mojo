@@ -4,9 +4,10 @@ import type { Body } from "@core/bodies/body";
 import type { ClosureKey } from "@core/storage/key";
 import type { Slot } from "@core/storage/slot";
 import type { borrow, mut, uint32 } from "@platform/core";
-import type { Reached } from "@program/targets/callers";
+import type { ExecutorDemand } from "./executor.js";
+import type { DemandIndex } from "@program/rows/demand";
 import type { Program } from "@program/rows/program";
-import { kindArray, kindGuard, kindList, kindMap, kindShared } from "@types/domains/domains";
+import { kindArray, kindList } from "@types/domains/domains";
 import type { TypeId, TypeRow } from "@types/rows/type-rows";
 import { ownStruct } from "./class.js";
 import type { Releasing } from "./release.js";
@@ -17,8 +18,7 @@ export function insideOf(program: Program, type: TypeId): TypeId | null {
     const arm = onlyArm(program, type);
     if (arm !== null) return arm;
     const kind = program.types.kind(type);
-    if (kind.same(kindMap)) return program.types.argument(type, 1);
-    return kind.same(kindList) || kind.same(kindArray) || kind.same(kindShared) ? program.types.argument(type, 0) : null;
+    return kind.same(kindList) || kind.same(kindArray) ? program.types.argument(type, 0) : null;
 }
 
 // The types that are released by steps: because their depth is not limited, because they are containers in containers, or
@@ -28,17 +28,16 @@ export class Steps {
     private numbers: Uint32Vector;
     private last: uint32;
 
-    // `tasks` and `kept` say what needs the loop.
-    constructor(program: Program, releasing: Releasing, tasks: Reached, kept: Reached) {
+    constructor(program: Program, releasing: Releasing, demand: DemandIndex, needs: ExecutorDemand) {
         this.numbers = zeros(program.types.count());
         this.last = 0;
         let marks = zeros(program.types.count());
         for (let position: uint32 = 0; position < marks.count(); position += 1) {
             const type = new Id<TypeRow>(position);
-            if (!program.types.open(type) && releasing.has(type) && releasing.group(type) !== null) marks.replace(position, 1);
+            if (!program.types.at(type).open && releasing.has(type) && releasing.group(type) !== null) marks.replace(position, 1);
         }
         // Each of the two rules can give the other one something to do.
-        while (around(program, releasing, new Needs(tasks, kept), marks) || beside(program, releasing, marks)) {}
+        while (around(program, releasing, demand, needs, marks) || beside(program, releasing, marks)) {}
         for (let position: uint32 = 0; position < marks.count(); position += 1) {
             if (marks.at(position) === 0) continue;
             this.last += 1;
@@ -55,28 +54,18 @@ export class Steps {
     any(): boolean { return this.last !== 0; }
 }
 
-// What says which releases need the loop.
-class Needs {
-    readonly tasks: borrow<Reached, tasks>;
-    readonly kept: borrow<Reached, kept>;
-
-    constructor(tasks: Reached, kept: Reached) {
-        this.tasks = tasks;
-        this.kept = kept;
-    }
-
-    has(type: TypeId): boolean { return this.tasks.release(type) || this.kept.release(type); }
-}
-
 // Marks the containers of values that the runtime cannot release by a call, and these values. Gives whether there was one.
-function around(program: Program, releasing: Releasing, needs: Needs, marks: mut<Uint32Vector>): boolean {
+function around(program: Program, releasing: Releasing, demand: DemandIndex, needs: ExecutorDemand, marks: mut<Uint32Vector>): boolean {
     let found = false;
     for (let position: uint32 = 0; position < program.types.count(); position += 1) {
         const type = new Id<TypeRow>(position);
-        if (marks.at(position) !== 0 || program.types.open(type) || !releasing.has(type)) continue;
+        if (program.types.at(type).open || !releasing.requiresPlan(type)) continue;
         const inside = insideOf(program, type);
         if (inside === null || !releasing.has(inside)) continue;
-        if (marks.at(inside.position) === 0 && !needs.has(inside) && called(program, releasing, inside)) continue;
+        // A surrounding container or an environment can have marked only
+        // the outer step. Its payload still needs a way to end.
+        if (marks.at(inside.position) !== 0 && marks.at(position) !== 0) continue;
+        if (marks.at(inside.position) === 0 && !needs.release(inside) && releaseMethod(program, releasing, demand, inside)) continue;
         marks.replace(position, 1);
         marks.replace(inside.position, 1);
         found = true;
@@ -105,8 +94,10 @@ function beside(program: Program, releasing: Releasing, marks: mut<Uint32Vector>
     return found;
 }
 
-// Whether a value has a function `release`.
-function called(program: Program, releasing: Releasing, type: TypeId): boolean {
+// A struct whose fields end natively has no generated release method.
+export function releaseMethod(program: Program, releasing: Releasing, demand: DemandIndex, type: TypeId): boolean {
+    if (!releasing.requiresPlan(type) || releasing.group(type) !== null) return false;
+    if (ownStruct(program, type)) return demand.release(type);
     const kind = program.types.kind(type);
-    return releasing.group(type) === null && (ownStruct(program, type) || dispatched(kind) || kind.same(kindGuard));
+    return dispatched(kind);
 }

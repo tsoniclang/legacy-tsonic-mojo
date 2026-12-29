@@ -16,7 +16,6 @@ import { environmentType, objectName } from "../types/environment.js";
 import { environment } from "../types/fixed.js";
 import { caught, foreignCall } from "./foreign.js";
 import { type Frame, Result } from "../frame/frame.js";
-import { hoisted } from "../releases/handler.js";
 import type { Link } from "../frame/link.js";
 import { give, input } from "../slots/operand.js";
 import type { Source } from "../frame/source.js";
@@ -44,15 +43,15 @@ function kernelValue(link: mut<Link>, program: Program, index: uint32, value: Ex
 // The inputs have errors of the program. They must be computed before they leave the open expressions.
 export function nativeHandler(link: Link, operation: Call): boolean {
     const target = operation.target;
-    return link.gpu.device === null && is<Id<ExternalKey>>(target) && link.names.functions.at(target).needs.raises;
+    return link.gpu.device === null && is<Id<ExternalKey>>(target) && link.names.functions.translates(target);
 }
 
 // A call of a function of a Mojo library or of a native file.
 export function libraryCall(frame: mut<Frame>, source: Source, variables: Variables, id: OperationId, operation: Call): void {
     const target = operation.target;
     if (!is<Id<ExternalKey>>(target)) throw new Error("Expected a function of a library");
-    const link = frame.link.names.functions.at(target);
-    const start = frame.written();
+    const translates = frame.link.names.functions.translates(target);
+    if (translates) frame.beginHandler();
     let given = new IdList<Expression>();
     for (let position: uint32 = 0; position < operation.inputs.count; position += 1) {
         const value = input(frame, source, operation, position);
@@ -65,10 +64,8 @@ export function libraryCall(frame: mut<Frame>, source: Source, variables: Variab
     const result = operation.result;
     if (result === null || !source.completes(id)) frame.statement(new Evaluate(value, true));
     else give(frame, source, variables, result, new Result(value, false));
-    if (!link.needs.raises) return;
-    frame.flush();
-    const inside = frame.cut(start);
-    const body = hoisted(frame, inside);
+    if (!translates) return;
+    const body = frame.endHandler();
     const statement = caught(frame.link, body, at);
     frame.statement(statement);
 }

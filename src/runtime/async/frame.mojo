@@ -1,6 +1,5 @@
 # The frame of a body that waits, and what the program holds of it: a task or a sequence. The generated structs have the fields.
 
-from std.memory import MaybeUninit
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
 
@@ -9,8 +8,8 @@ from .fault import Failure
 from .loop import Loop, waitsbackground
 from .events import unhandled
 from .inbox import Token
-from .place import Around
-from .task import Pending
+from .place import Around, Space
+from .task import Held, Pending
 
 # Keep the caller's possible stack alias visible at call boundaries. Only stored links use Address.
 comptime FrameRef = Pointer[NoneType, MutUnsafeAnyOrigin]
@@ -20,53 +19,40 @@ struct Keep[T: Movable](Movable):
     """The storage of a variable that knows whether something is in it. What is left in it ends with it, except a value whose release
     is planned: the generated code takes that out."""
 
-    var there: Bool
-    var value: MaybeUninit[Self.T]
+    var value: Optional[Held[Self.T]]
 
     @always_inline
     def __init__(out self):
-        self.there = False
-        self.value = MaybeUninit[Self.T]()
-
-    def __init__(out self, *, deinit move: Self):
-        self.there = move.there
-        self.value = MaybeUninit[Self.T]()
-        if self.there:
-            # Only a live slot transfers its payload and the source shell is then empty.
-            self.value.unsafe_write(move.value.unsafe_ptr().unsafe_take_pointee())
-        move.value^.unsafe_forget()
+        self.value = None
 
     @always_inline
     def __deinit__(deinit self):
         self.empty()
-        # empty has already handled the live payload.
-        self.value^.unsafe_forget()
+        self.value^.deinit_assert_empty()
+
+    @always_inline
+    def there(self) -> Bool:
+        return Bool(self.value)
 
     @always_inline
     def empty(mut self):
         comptime if conforms_to(Self.T, Movable & Deinitable):
-            if self.there:
-                self.there = False
-                # Clearing the flag gives this path the sole destruction right.
-                self.value.unsafe_ptr().unsafe_deinit_pointee()
+            if self.value:
+                _ = self.value.take().open()
 
     @always_inline
-    def at(ref self) -> ref[Around[origin_of(self).mut]] Self.T:
-        # The current resume state requires this slot to be live.
-        return Pointer(to=self.value.unsafe_assume_init()).unsafe_origin_cast[Around[origin_of(self).mut]]()[]
+    def at(ref self) -> ref[origin_of(self.value.value().value)] Self.T:
+        return self.value.value().value
 
     @always_inline
     def fill(mut self, var value: Self.T):
         self.empty()
-        # empty leaves storage ready for one initialization.
-        self.value.unsafe_write(value^)
-        self.there = True
+        self.value^.deinit_assert_empty()
+        self.value = Held(value^)
 
     @always_inline
     def take(mut self) -> Self.T:
-        self.there = False
-        # The flag is cleared before handing off the live payload.
-        return self.value.unsafe_ptr().unsafe_take_pointee()
+        return self.value.take().open()
 
 
 struct Head(Movable):
@@ -123,6 +109,13 @@ comptime stepitem = Step(1)
 comptime stepends = Step(2)
 
 
+trait Unopened(Movable):
+    """An input record starts with Head in state zero and contains no child frame."""
+
+    def start(deinit self, mut loop: Loop) -> Address:
+        ...
+
+
 trait Stepped(Deinitable, Movable):
     """The frame of a sequence that does not need the loop. Its first field is its `Base`."""
 
@@ -147,7 +140,13 @@ def headat(at: Address) -> ref[Around[True]] Head:
 
 
 @always_inline
-def makeframe[F: Deinitable & Movable](
+def framecell[F: Movable](mut slot: Space[F]) -> Pointer[F, MutUnsafeAnyOrigin]:
+    """Storage granted by Frames.inside. End in place before the call site is reached again."""
+    return slot.value.unsafe_ptr().unsafe_origin_cast[MutUnsafeAnyOrigin]()
+
+
+@always_inline
+def makeframe[F: Movable](
     var frame: F, number: UInt32, slot: Optional[Pointer[F, MutUnsafeAnyOrigin]] = None,
 ) -> Address:
     """Containment supplies stable uninitialized storage at the caller."""
@@ -168,6 +167,45 @@ def freeframe[F: Deinitable & Movable](at: Address):
     frame.unsafe_deinit_pointee()
     if independent:
         frame.unsafe_free()
+
+
+@always_inline
+def requestcell[F: Movable](mut slot: Space[F]) -> Address:
+    # The record cannot name the type of a recursive caller. Only its own start restores F.
+    return framecell(slot).unsafe_bitcast[NoneType]().unsafe_origin_cast[MutUntrackedOrigin]()
+
+
+@always_inline
+def storedcell[F: Movable](cell: Optional[Address]) -> Optional[Pointer[F, MutUnsafeAnyOrigin]]:
+    if not cell:
+        return None
+    # The maker saved exactly this frame type in requestcell.
+    return cell.value().unsafe_bitcast[F]().unsafe_origin_cast[MutUnsafeAnyOrigin]()
+
+
+@always_inline
+def takeinputs[F: Unopened](home: FrameRef) -> F:
+    # Only the owner of the unopened handle can make this transfer.
+    var at = home.unsafe_bitcast[F]()
+    var independent = headat(home.unsafe_origin_cast[MutUntrackedOrigin]()).independent
+    var inputs = at.unsafe_take_pointee()
+    if independent:
+        at.unsafe_free()
+    return inputs^
+
+
+@always_inline
+def requestframe[F: Unopened](home: FrameRef, mut loop: Loop) -> Address:
+    var at = home.unsafe_origin_cast[MutUntrackedOrigin]()
+    if headat(at).state:
+        return at
+    return takeinputs[F](home).start(loop)
+
+
+@always_inline
+def finishround(mut outcome: Optional[Failure]) raises Failure:
+    if outcome:
+        raise outcome.take()
 
 
 def beginsequence[F: Stepped](home: FrameRef):
@@ -250,7 +288,7 @@ def endframe(home: FrameRef, mut loop: Loop) raises Failure:
 def waits(mut head: Head, state: UInt32) -> Bool:
     """Whether the frame has to wait for its inner one. Then it goes on at this point."""
     # The wait transition installs the inner frame before testing readiness.
-    ref inner = headat(head.inner.unsafe_value())
+    ref inner = headat(head.inner.value())
     if inner.answered:
         return False
     inner.waiter = addressof(head)
@@ -295,13 +333,14 @@ def taketask[T: Movable, F: Deinitable & Movable = NoneType](at: Address, mut lo
 @always_inline
 def received[T: Movable, F: Deinitable & Movable = NoneType](mut head: Head, mut loop: Loop) raises Failure -> T:
     # Completion transfers the pending task once.
-    return taketask[T, F](head.inner.unsafe_take(), loop)
+    return taketask[T, F](head.inner.take(), loop)
 
 
+@always_inline
 def arrived(mut head: Head, mut loop: Loop) raises Failure -> Optional[Address]:
     """The sequence, if it has an item. After its end or an error it is gone."""
     # The next transition consumes the suspended sequence head.
-    var at = head.inner.unsafe_take()
+    var at = head.inner.take()
     ref inner = headat(at)
     inner.answered = False
     if not inner.ended:
@@ -318,7 +357,7 @@ def arrived(mut head: Head, mut loop: Loop) raises Failure -> Optional[Address]:
 def takeitem[T: Movable](at: Address) -> T:
     """The item that a sequence has given, once."""
     ref home = placeat[Base[T]](at).value
-    if not home.there:
+    if not home.there():
         abort("a defect of the compiler: an item was already claimed")
     return home.take()
 
@@ -517,26 +556,3 @@ def settle(mut loop: Loop, var previous: Optional[Failure]) -> Optional[Failure]
                 except failure:
                     previous = failure^
     return previous^
-
-
-# A checked hook borrows the owned native value for its last use. Native destruction also runs on error.
-@always_inline
-def endhook[T: Movable & Deinitable](var value: T, hook: def(mut T) raises Failure thin -> None) raises Failure:
-    hook(value)
-
-
-@always_inline
-def endhooklooped[T: Movable & Deinitable](
-    var value: T, hook: def(mut Loop, mut T) raises Failure thin -> None, mut loop: Loop,
-) raises Failure:
-    hook(loop, value)
-
-
-@always_inline
-def endplain[T: Movable & Deinitable](var value: T, hook: def(mut T) thin -> None):
-    hook(value)
-
-
-@always_inline
-def endplainlooped[T: Movable & Deinitable](var value: T, hook: def(mut Loop, mut T) thin -> None, mut loop: Loop):
-    hook(loop, value)

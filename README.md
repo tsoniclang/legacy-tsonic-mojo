@@ -5,7 +5,13 @@ executable with Mojo. The resulting program runs without Node.js.
 
 Mojo is one of the [four targets in Tsonic 0.3.0](https://github.com/tsoniclang/tsonic/blob/main/docs/handbook/reference/targets.md#which-features-can-i-use). It supports
 raw pointers, CPU vectors and unfilled storage. [GPU execution](https://github.com/tsoniclang/tsonic/blob/main/docs/handbook/gpu/first.md)
-requires compatible hardware on Linux.
+requires compatible hardware on Linux. See [Mojo target limits](docs/limits.md) for process storage.
+
+On Mojo, `spawn` from `common:threads` starts a dedicated thread.
+Its handle transfers the result or failure to one caller of `join`.
+Use `pooled` to return a Task from a job on the executor pool.
+See the [thread example](https://github.com/tsoniclang/libs/blob/main/common/README.md#running-work-on-another-thread)
+and [Mojo's execution rules](docs/design/lld/05-tasks-and-threads.md#13-thread-jobs-and-background-owners).
 
 ## Install and run a program
 

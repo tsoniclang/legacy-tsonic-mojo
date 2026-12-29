@@ -1,18 +1,17 @@
 import type { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import { Uint32Vector } from "@base/identity/uint32-vector";
-import { Cleanup } from "@core/storage/layout";
 import type { InstanceId } from "@core/storage/key";
+import { UnsafeCell } from "@types/rows/carrier";
 import { Error, is, move, type mut, type uint32 } from "@platform/core";
-import { kindArray, kindGuard, kindList, kindMap, kindMutex, kindSequence, kindShared, produces } from "@types/domains/domains";
+import { kindArray, kindList, kindSequence, produces } from "@types/domains/domains";
 import type { TypeId } from "@types/rows/type-rows";
 import { ownStruct } from "../../layout/class.js";
-import { foreignClassName } from "../../layout/release.js";
 import { insideOf } from "../../layout/step.js";
 import { dispatched } from "../../layout/union.js";
 import { concat, decimal } from "../../platform/format.js";
-import { runtimeEndhook, runtimeEndhooklooped, runtimeEndplain, runtimeEndplainlooped, runtimeEndvalue, runtimeFailure, type RuntimeName, runtimePlanned, runtimeReleasearray, runtimeReleaselist, runtimeReleasemap, runtimeReleasemaybe,
-    runtimeReleaseshared, runtimeValueas } from "../../runtime/catalog.js";
+import { runtimeEndvalue, runtimeFailure, type RuntimeName, runtimePlanned, runtimeReleasearray, runtimeReleaselist,
+    runtimeReleasemaybe, runtimeValueas } from "../../runtime/catalog.js";
 import { Binding } from "../../tree/binding.js";
 import { type Expression, receiver } from "../../tree/expression.js";
 import { intrinsicOptional } from "../../tree/intrinsic.js";
@@ -20,7 +19,7 @@ import { type CopyForm, StructEnd, StructForm } from "../../tree/item.js";
 import { absent } from "../../tree/literal.js";
 import { operatorIsNot } from "../../tree/operator.js";
 import { Assign, Evaluate, Handler, If, Protect, Raise, type Statement, Variable } from "../../tree/statement.js";
-import { applied, runtimeCall, runtimeCall2, runtimeCall3 } from "../adapters/apply.js";
+import { applied, runtimeCall } from "../adapters/apply.js";
 import { binary, type ExpressionId, invoke, invoke1, invoke2, member, method0, method1, reference, take } from "../frame/expression.js";
 import type { Link } from "../frame/link.js";
 import { movedOut } from "../slots/moved.js";
@@ -31,18 +30,14 @@ export function stepRelease(number: uint32): string { return concat("release_", 
 
 // Whether a value of the type has a function `release` without inputs, as the containers of the runtime call it.
 export function planned(link: Link, type: TypeId): boolean {
-    if (!link.layout.releasing.has(type) || link.layout.releaseLooped(type) || link.layout.steps.at(type) !== null) return false;
-    const kind = link.program.types.kind(type);
-    return ownStruct(link.program, type) || dispatched(kind) || kind.same(kindGuard);
+    return link.layout.standaloneEnd(link.program, type);
 }
 
-// Both callers have the element from insideOf. The fifth form is the optional.
+// Both callers have the element from insideOf. The third form is the optional.
 function container(link: Link, type: TypeId): RuntimeName {
     const kind = link.program.types.kind(type);
     if (kind.same(kindList)) return runtimeReleaselist;
     if (kind.same(kindArray)) return runtimeReleasearray;
-    if (kind.same(kindMap)) return runtimeReleasemap;
-    if (kind.same(kindShared)) return runtimeReleaseshared;
     return runtimeReleasemaybe;
 }
 
@@ -51,28 +46,9 @@ export function released(link: mut<Link>, type: TypeId, value: ExpressionId, loo
     return releaseCall(link, type, value, loop, false);
 }
 
-// A native class has no generated methods. Keep its value alive until the checked hook returns or throws.
-function nativeEnd(link: mut<Link>, type: TypeId, value: ExpressionId, loop: ExpressionId | null): ExpressionId {
-    if (foreignClassName(link.program, type) !== null) {
-        const cleanup = link.program.cleanup(type);
-        const hook = is<Cleanup>(cleanup) ? cleanup.hook : null;
-        if (hook !== null) {
-            const binding = link.instance(hook);
-            const callee = reference(link.tree, binding);
-            const throws = link.layout.releasing.hookThrows(type);
-            if (!link.layout.looped(link.layout.bodies.instance(hook))) {
-                return runtimeCall2(link, throws ? runtimeEndhook : runtimeEndplain, value, callee);
-            }
-            if (loop === null) throw new Error("Expected the loop for a native hook");
-            return runtimeCall3(link, throws ? runtimeEndhooklooped : runtimeEndplainlooped, value, callee, loop);
-        }
-    }
-    return runtimeCall(link, runtimeEndvalue, value);
-}
-
-// A field retains the origins of its struct through each take from a mutex.
+// A field retains the origins of its struct through each take from an interior cell.
 function releaseCall(link: mut<Link>, type: TypeId, value: ExpressionId, loop: ExpressionId | null, field: boolean): ExpressionId {
-    if (link.layout.releasing.whole(type)) return nativeEnd(link, type, value, loop);
+    if (link.layout.releasing.whole(type)) return runtimeCall(link, runtimeEndvalue, value);
     const looped = link.layout.releaseLooped(type);
     const step = link.layout.steps.at(type);
     if (step !== null) {
@@ -85,16 +61,18 @@ function releaseCall(link: mut<Link>, type: TypeId, value: ExpressionId, loop: E
         }
         return loop !== null && looped ? invoke2(link.tree, callee, input, loop) : invoke1(link.tree, callee, input);
     }
+    const carrier = link.program.types.carrier(type);
+    if (carrier !== null) {
+        if (!is<UnsafeCell>(carrier.kind)) return runtimeCall(link, runtimeEndvalue, value);
+        const item = method0(link.tree, value, "opencell");
+        if (!link.layout.releasing.has(carrier.element)) return runtimeCall(link, runtimeEndvalue, item);
+        return releaseCall(link, carrier.element, item, loop, field);
+    }
     const kind = link.program.types.kind(type);
-    if (ownStruct(link.program, type) || dispatched(kind) || kind.same(kindGuard)) {
+    if (ownStruct(link.program, type) || dispatched(kind)) {
         return loop !== null && looped ? method1(link.tree, value, "release", loop) : method0(link.tree, value, "release");
     }
     if (produces(kind)) return releaseProducer(link, value, loop);
-    if (kind.same(kindMutex)) {
-        const inside = link.program.types.argument(type, 0);
-        const held = method0(link.tree, value, "take");
-        return releaseCall(link, inside, held, loop, field);
-    }
     const inside = insideOf(link.program, type);
     if (inside === null) throw new Error("Expected a type with a release");
     return containerRelease(link, type, inside, value);
@@ -131,28 +109,38 @@ export class Endings {
     }
 
     add(this: mut<Endings>, link: mut<Link>, statement: Statement, throws: boolean): void {
-        this.statements.append(link.tree.addStatement(statement));
+        this.include(link.tree.addStatement(statement), throws);
+    }
+
+    include(this: mut<Endings>, statement: Id<Statement>, throws: boolean): void {
+        this.statements.append(statement);
         this.throwing.append(throws ? 1 : 0);
     }
 
     count(): uint32 { return this.statements.count(); }
 
     // Whether something follows a step that can fail.
-    private protects(): boolean {
-        for (let position: uint32 = 0; position + 1 < this.throwing.count(); position += 1) if (this.throwing.at(position) !== 0) return true;
+    private protects(routed: boolean): boolean {
+        for (let position: uint32 = 0; position < this.throwing.count(); position += 1) {
+            if (this.throwing.at(position) !== 0) return routed || position + 1 < this.throwing.count();
+        }
         return false;
     }
 
-    finish(link: mut<Link>): IdList<Statement> { return this.run(link, null); }
+    finish(link: mut<Link>): IdList<Statement> { return this.run(link, null, null); }
 
     // In a handler the incoming failure continues unless a later release fails.
-    failed(link: mut<Link>, failure: Id<Binding>): IdList<Statement> { return this.run(link, failure); }
+    failed(link: mut<Link>, failure: Id<Binding>): IdList<Statement> { return this.run(link, failure, null); }
 
-    private run(link: mut<Link>, failure: Id<Binding> | null): IdList<Statement> {
+    routed(link: mut<Link>, passing: IdList<Statement>): IdList<Statement> {
+        return this.run(link, null, passing);
+    }
+
+    private run(link: mut<Link>, failure: Id<Binding> | null, passing: IdList<Statement> | null): IdList<Statement> {
         let result = new IdList<Statement>();
         const caught = failure === null ? null : reference(link.tree, failure);
         const incoming = caught === null ? null : take(link.tree, caught);
-        if (!this.protects()) {
+        if (!this.protects(passing !== null && passing.count() !== 0)) {
             for (let position: uint32 = 0; position < this.statements.count(); position += 1) result.append(this.statements.at(position));
             if (incoming !== null) result.append(link.tree.addStatement(new Raise(incoming)));
             return move(result);
@@ -176,8 +164,11 @@ export class Endings {
         const test = binary(link.tree, operatorIsNot, held, none);
         const again = reference(link.tree, pending);
         // Only the nonempty branch rethrows the pending error.
-        const last = method0(link.tree, again, "unsafe_take");
+        const last = method0(link.tree, again, "take");
         let raise = new IdList<Statement>();
+        if (passing !== null) {
+            for (let i: uint32 = 0; i < passing.count(); i += 1) raise.append(passing.at(i));
+        }
         raise.append(link.tree.addStatement(new Raise(last)));
         const yes = link.tree.block(raise);
         result.append(link.tree.addStatement(new If(test, yes, null)));
@@ -228,7 +219,7 @@ export function hooked(link: mut<Link>, hook: InstanceId, value: ExpressionId, l
 // The head of the struct of a type.
 export function structForm(link: mut<Link>, type: TypeId, copies: CopyForm): StructForm {
     let end: StructEnd | null = null;
-    if (link.layout.releasing.has(type)) {
+    if (link.layout.releasing.requiresPlan(type)) {
         const plain = planned(link, type);
         const trait = plain ? link.runtime(runtimePlanned) : null;
         const error = plain && link.layout.releasing.throws(type) ? link.runtimeType(runtimeFailure) : null;

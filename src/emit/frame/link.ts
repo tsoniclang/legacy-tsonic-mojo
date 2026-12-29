@@ -1,4 +1,5 @@
 import type { FrameName } from "../../selection/frames.js";
+import { PairIndex } from "@base/identity/pair-index";
 import { Id } from "@base/identity/id";
 import { KernelOutput } from "./kernel.js";
 import { homeOf } from "../../selection/kernels.js";
@@ -12,7 +13,8 @@ import { type borrow, Error, is, type mut, type uint32 } from "@platform/core";
 import { appendRow, createList, type List, rowAt, rowCount } from "@platform/list";
 import type { Program } from "@program/rows/program";
 import type { ModuleId } from "@source/project";
-import type { TypeId } from "@types/rows/type-rows";
+import { kindCallable } from "@types/domains/domains";
+import type { TypeId, TypeRow } from "@types/rows/type-rows";
 import type { Layout } from "../../layout/layout.js";
 import { concat, decimal } from "../../platform/format.js";
 import type { RuntimeName } from "../../runtime/catalog.js";
@@ -40,6 +42,7 @@ export function placeText(program: Program, origin: Origin): string {
 
 // One output module while it is written: its tree, and a binding for everything that a body refers to.
 export class Link {
+    promotions: PairIndex;
     tree: Tree;
     gpu: KernelOutput;
     readonly test: boolean;
@@ -54,10 +57,20 @@ export class Link {
     private readonly shared: boolean;
     private imports: List<Import>;
     private items: List<Item>;
+    // External id to its one local adapter, for an archive or a runtime role.
+    localAdapters: PairIndex;
+    // Per module. None of the three text operations needs a helper in an unused module.
+    decodeBytes: Id<Binding> | null;
+    byteIndex: Id<Binding> | null;
+    bytePlace: Id<Binding> | null;
+    textSuffix: Id<Binding> | null;
+    textRange: Id<Binding> | null;
     private runtimeNames: TextIndex;
     private runtimeBindings: IdList<Binding>;
     // By row: one more than its binding, or zero.
+    private resume: Id<Binding> | null;
     private instances: Uint32Vector;
+    private elements: Uint32Vector;
     private constants: Uint32Vector;
     private values: Uint32Vector;
     // By binding: one if it is a constant text, which has a type of its own in Mojo.
@@ -67,16 +80,21 @@ export class Link {
     // By body: its frame, and the function with its code.
     private frames: Uint32Vector;
     private steps: Uint32Vector;
+    private runs: Uint32Vector;
+    private unopened: Uint32Vector;
     // By type of the program and by form: one more than the type of the output, or zero.
     private types: Uint32Vector;
     // By type of the program: one more than the binding of its struct.
     private structs: Uint32Vector;
+    // The first native reference to each function descriptor in this module.
+    descriptors: IdList<TypeRow>;
     private libraryNames: TextIndex;
     private libraryBindings: IdList<Binding>;
     private readonly nothing: Run<Type>;
 
     constructor(program: Program, layout: Layout, names: OutputNames, module: ModuleId | string, test: boolean) {
         this.tree = new Tree();
+        this.promotions = new PairIndex();
         this.gpu = new KernelOutput(program);
         this.program = program;
         this.layout = layout;
@@ -87,9 +105,17 @@ export class Link {
         this.test = test;
         this.imports = createList<Import>();
         this.items = createList<Item>();
+        this.localAdapters = new PairIndex();
+        this.decodeBytes = null;
+        this.byteIndex = null;
+        this.bytePlace = null;
+        this.textSuffix = null;
+        this.textRange = null;
         this.runtimeNames = new TextIndex(0xffff_fff0);
         this.runtimeBindings = new IdList<Binding>();
+        this.resume = null;
         this.instances = zeros(program.instances());
+        this.elements = zeros(names.elements.count());
         this.constants = zeros(program.constants());
         this.texts = new Uint32Vector(0xffff_ffff);
         this.values = zeros(program.values());
@@ -97,8 +123,11 @@ export class Link {
         this.environments = zeros(program.closures());
         this.frames = zeros(names.frames.count());
         this.steps = zeros(names.frames.count());
+        this.runs = zeros(names.frames.count());
+        this.unopened = zeros(names.frames.count());
         this.types = zeros(program.types.count() * typeForms);
         this.structs = zeros(program.types.count());
+        this.descriptors = new IdList<TypeRow>();
         this.libraryNames = new TextIndex(0xffff_fff0);
         this.libraryBindings = new IdList<Binding>();
         this.nothing = this.tree.types.run(new IdList<Type>());
@@ -165,6 +194,26 @@ export class Link {
         return binding;
     }
 
+    elementFunction(this: mut<Link>, id: InstanceId, index: uint32): Id<Binding> {
+        const first = this.names.elements.at(id, 0);
+        if (first !== null && first === index && !this.names.elements.ordinary(id)) return this.instance(id);
+        const known = this.elements.at(index);
+        if (known !== 0) return new Id<Binding>(known - 1);
+        const module = this.program.instance(id).module;
+        const name = this.names.elements.form(index).name;
+        const binding = this.own(module, name);
+        this.elements.replace(index, binding.position + 1);
+        return binding;
+    }
+
+    entryResume(this: mut<Link>, id: InstanceId, name: string): Id<Binding> {
+        if (this.resume !== null) return this.resume;
+        const module = this.program.instance(id).module;
+        const result = this.own(module, name);
+        this.resume = result;
+        return result;
+    }
+
     instance(this: mut<Link>, id: InstanceId): Id<Binding> {
         const known = this.instances.at(id.position);
         if (known !== 0) return new Id<Binding>(known - 1);
@@ -209,6 +258,17 @@ export class Link {
         return binding;
     }
 
+    inputsAt(this: mut<Link>, position: uint32): Id<Binding> {
+        const known = this.unopened.at(position);
+        if (known !== 0) return new Id<Binding>(known - 1);
+        const row: FrameName = this.names.frames.row(position);
+        const name = row.inputs;
+        if (name === null) throw new Error("Expected an unopened sequence");
+        const binding = this.own(row.module, name);
+        this.unopened.replace(position, binding.position + 1);
+        return binding;
+    }
+
     step(this: mut<Link>, body: uint32): Id<Binding> {
         const position = this.names.frames.number(body, this.gpu.host) - 1;
         const known = this.steps.at(position);
@@ -216,6 +276,22 @@ export class Link {
         const row: FrameName = this.names.frames.row(position);
         const binding = this.own(row.module, row.step);
         this.steps.replace(position, binding.position + 1);
+        return binding;
+    }
+
+    run(this: mut<Link>, body: uint32): Id<Binding> {
+        const position = this.names.frames.number(body, this.gpu.host) - 1;
+        return this.runAt(position);
+    }
+
+    runAt(this: mut<Link>, position: uint32): Id<Binding> {
+        const known = this.runs.at(position);
+        if (known !== 0) return new Id<Binding>(known - 1);
+        const row: FrameName = this.names.frames.row(position);
+        const name = row.run;
+        if (name === null) throw new Error("Expected a consuming entry");
+        const binding = this.own(row.module, name);
+        this.runs.replace(position, binding.position + 1);
         return binding;
     }
 
@@ -263,7 +339,21 @@ export class Link {
 
     // A function in the module with the records and unions, which also has what belongs to no module of the program.
     common(this: mut<Link>, name: string): Id<Binding> {
-        if (!this.shared) return this.library(typesModule, name);
+        return this.shared ? this.local(name) : this.library(typesModule, name);
+    }
+
+    nativeRecord(this: mut<Link>, type: TypeId): Id<Binding> {
+        const row = this.names.structs.at(type);
+        const name = row.incoming;
+        if (name === null) throw new Error("Expected a native supplier");
+        const module = row.module;
+        if (module === null) return this.common(name);
+        if (this.module !== null && module.same(this.module)) return this.local(name);
+        const path = this.names.modules.path(module);
+        return this.library(path, name);
+    }
+
+    private local(this: mut<Link>, name: string): Id<Binding> {
         const position = this.libraryNames.intern(name);
         if (position === null) throw new Error("Too many names of a library");
         if (position === this.libraryBindings.count()) this.libraryBindings.append(this.tree.bindings.add(new Binding(name)));
@@ -279,6 +369,7 @@ export class Link {
         const name: string = row.name;
         const binding = this.where(module, name);
         this.structs.replace(type.position, binding.position + 1);
+        if (this.program.types.kind(type).same(kindCallable)) this.descriptors.append(type);
         return binding;
     }
 

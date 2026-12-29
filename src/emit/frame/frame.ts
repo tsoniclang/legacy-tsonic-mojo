@@ -2,8 +2,10 @@ import { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import { PairIndex } from "@base/identity/pair-index";
 import { Uint32Vector, zeros } from "@base/identity/uint32-vector";
+import type { ActionId } from "@core/bodies/release";
 import type { ConstantId } from "@core/storage/constant";
 import type { OperationId, OperationRow } from "@core/operations/operation";
+import type { LoopId } from "@core/storage/marks";
 import type { SlotId } from "@core/storage/slot";
 import { Error, type ImplicitlyCopyable, is, move, type mut, type uint32 } from "@platform/core";
 import { appendRow, createList, type List, popRow, rowAt, rowCount } from "@platform/list";
@@ -14,11 +16,11 @@ import { Binding } from "../../tree/binding.js";
 import type { Block } from "../../tree/block.js";
 import { Choice, type Expression, ListLiteral, Load, Member, Reference } from "../../tree/expression.js";
 import { FloatLiteral, IntegerLiteral, TextLiteral, TruthLiteral } from "../../tree/literal.js";
-import { type Statement, Variable } from "../../tree/statement.js";
+import { Assign, Evaluate, If, Protect, type Statement, Variable } from "../../tree/statement.js";
 import type { Tree } from "../../tree/tree.js";
 import type { Type } from "../../tree/type.js";
 import { runtimeCall } from "../adapters/apply.js";
-import { type ExpressionId, load, member, method0, reference, temporaryName } from "./expression.js";
+import { type ExpressionId, load, member, method0, reference, take, temporaryName } from "./expression.js";
 import { FrameFields } from "../slots/field.js";
 import type { Link } from "./link.js";
 
@@ -112,15 +114,76 @@ export function holding(link: mut<Link>, value: ExpressionId, held: Held): Expre
     if (held.same(heldValue)) return value;
     const change = held.same(heldChange);
     const row = link.tree.expressions.at(value);
-    if (is<Load>(row) && row.change === change) return row.pointer;
+    if (is<Load>(row) && row.change !== null && row.change === change) return row.pointer;
     return runtimeCall(link, change ? runtimeLendmut : runtimeLend, value);
 }
 
+// An action tail can be shared by normal and failing routes.
+export class Stop implements ImplicitlyCopyable {
+    readonly action: ActionId;
+    failing: boolean;
+
+    constructor(action: ActionId, failing: boolean) {
+        this.action = action;
+        this.failing = failing;
+    }
+}
+
+// Compiler state for a nested visitor. An exit from the body can leave
+// several enclosing visitors, one checked RunEnd at a time.
+export class Delivery implements ImplicitlyCopyable {
+    readonly loop: LoopId;
+    readonly owner: SlotId;
+    readonly item: ExpressionId;
+    readonly route: ExpressionId;
+    readonly leaving: ExpressionId;
+    returns: boolean;
+    closes: boolean;
+    result: SlotId | null;
+
+    constructor(loop: LoopId, owner: SlotId, item: ExpressionId, route: ExpressionId, leaving: ExpressionId) {
+        this.loop = loop;
+        this.owner = owner;
+        this.item = item;
+        this.route = route;
+        this.leaving = leaving;
+        this.returns = false;
+        this.closes = false;
+        this.result = null;
+    }
+}
+
 // The statements of one body while it is written, and its open expressions.
+class RoundItem implements ImplicitlyCopyable {
+    readonly at: SlotId;
+    readonly value: ExpressionId;
+
+    constructor(at: SlotId, value: ExpressionId) { this.at = at; this.value = value; }
+}
+
+// A private handler protects execution without opening a source scope.
+class ProtectedRegion implements ImplicitlyCopyable {
+    readonly depth: uint32;
+    readonly body: uint32;
+    readonly declarations: uint32;
+
+    constructor(depth: uint32, body: uint32, declarations: uint32) {
+        this.depth = depth;
+        this.body = body;
+        this.declarations = declarations;
+    }
+}
+
 export class Frame {
     link: mut<Link>;
     // The loop of the thread, or null if the function does not have it.
     loop: ExpressionId | null;
+    visitor: ExpressionId | null;
+    stop: ExpressionId | null;
+    delivery: Delivery | null;
+    stops: List<Stop>;
+    reads: IdList<Binding>;
+    private ends: Uint32Vector;
     // The fields of the frame of a body that waits.
     fields: FrameFields;
     // The operation that is translated.
@@ -129,19 +192,23 @@ export class Frame {
     private variables: Uint32Vector;
     // By slot: one more than the expression of its `Space` or `Keep`, or zero.
     private spaces: Uint32Vector;
+    private tracked: Uint32Vector;
     private statements: IdList<Statement>;
+    private regions: List<ProtectedRegion>;
+    private declarations: IdList<Statement>;
     // A text can be lent in several branches. Its String has one place in the enclosing body.
     private texts: PairIndex;
     private first: IdList<Statement>;
+    private cells: IdList<Statement>;
     // Where the statements and the open expressions of each open block begin.
     private starts: Uint32Vector;
     private bases: Uint32Vector;
     // The open expressions, in the order of their operations, and how many are inside each other in each of them.
     private open: List<Open>;
     private heights: Uint32Vector;
-    // The access that the bound in hand joins, and the checked elements by their bounds.
-    following: OperationId | null;
-    selections: PairIndex;
+    private items: List<RoundItem>;
+    // Follow a named local reference back to its original place when ordering assignments.
+    private aliases: PairIndex;
     // What the current operation took, how much of it was read, its height, and whether all of it can be read late.
     private taken: List<Open>;
     private position: uint32;
@@ -150,16 +217,26 @@ export class Frame {
 
     constructor(link: mut<Link>, slots: uint32) {
         this.link = link;
-        this.following = null;
-        this.selections = new PairIndex();
+        this.items = createList<RoundItem>();
+        this.aliases = new PairIndex();
         this.loop = null;
+        this.visitor = null;
+        this.stop = null;
+        this.delivery = null;
+        this.stops = createList<Stop>();
+        this.reads = new IdList<Binding>();
+        this.ends = new Uint32Vector(slots);
         this.fields = new FrameFields(slots);
         this.current = new Id<OperationRow>(0);
         this.variables = zeros(slots);
         this.spaces = zeros(slots);
+        this.tracked = zeros(slots);
         this.statements = new IdList<Statement>();
+        this.regions = createList<ProtectedRegion>();
+        this.declarations = new IdList<Statement>();
         this.texts = new PairIndex();
         this.first = new IdList<Statement>();
+        this.cells = new IdList<Statement>();
         this.starts = new Uint32Vector(0xffff_ffff);
         this.bases = new Uint32Vector(0xffff_ffff);
         this.open = createList<Open>();
@@ -171,6 +248,17 @@ export class Frame {
     }
 
     // Whether the body waits or gives a sequence.
+    bindEnd(this: mut<Frame>, slot: SlotId, error: ExpressionId): void {
+        if (this.ends.count() === 0) this.ends.extend(this.variables.count());
+        this.ends.replace(slot.position, error.position + 1);
+    }
+
+    endAt(slot: SlotId): ExpressionId | null {
+        if (this.ends.count() === 0) return null;
+        const at = this.ends.at(slot.position);
+        return at === 0 ? null : new Id<Expression>(at - 1);
+    }
+
     suspends(): boolean { return this.fields.frame !== null; }
 
     // A new field of the frame, or null if the body has none.
@@ -178,11 +266,35 @@ export class Frame {
         const frame = this.fields.frame;
         if (frame === null) return null;
         const name = this.fields.add(wanted, type, value);
-        const self = reference(this.link.tree, frame);
-        return member(this.link.tree, self, name);
+        return member(this.link.tree, frame, name);
     }
 
     // What stands for a slot: its variable, the place behind the pointer in it, or a field of an environment.
+    openItem(this: mut<Frame>, at: SlotId, value: ExpressionId): void { appendRow(this.items, new RoundItem(at, value)); }
+    closeItem(this: mut<Frame>): void { popRow(this.items); }
+
+    itemAt(at: SlotId): ExpressionId | null {
+        for (let i = rowCount(this.items); i > 0; i -= 1) {
+            const item = rowAt(this.items, i - 1);
+            if (item.at.same(at)) return item.value;
+        }
+        return null;
+    }
+
+    isItem(value: ExpressionId): boolean {
+        const count = rowCount(this.items);
+        return count !== 0 && rowAt(this.items, count - 1).value.same(value);
+    }
+
+    alias(this: mut<Frame>, binding: Id<Binding>, value: ExpressionId): void {
+        this.aliases.insert(binding.position, 0, value.position);
+    }
+
+    original(binding: Id<Binding>): ExpressionId | null {
+        const index = this.aliases.lookup(binding.position, 0);
+        return index === null ? null : new Id<Expression>(index);
+    }
+
     settle(this: mut<Frame>, slot: SlotId, value: ExpressionId): void { this.variables.replace(slot.position, value.position + 1); }
 
     // Gives a slot a variable that holds this.
@@ -193,17 +305,30 @@ export class Frame {
     }
 
     // A slot in a `Space` or in a `Keep`: a variable, or a field of a frame.
-    bindSpace(this: mut<Frame>, slot: SlotId, space: ExpressionId, held: Held): void {
+    bindSpace(this: mut<Frame>, slot: SlotId, space: ExpressionId, held: Held, keep: boolean): void {
+        if (keep) this.tracked.replace(slot.position, 1);
         this.spaces.replace(slot.position, space.position + 1);
         const inside = method0(this.link.tree, space, "at");
         const place = behind(this.link.tree, inside, held);
         this.settle(slot, place);
     }
 
+    // The checked producer initializes only the position, never a pointer.
+    bindPosition(this: mut<Frame>, slot: SlotId, field: ExpressionId): void {
+        this.spaces.replace(slot.position, field.position + 1);
+        const position = method0(this.link.tree, field, "value");
+        this.settle(slot, position);
+    }
+
     // The `Space` or the `Keep` of a slot, or null.
     space(slot: SlotId): ExpressionId | null {
         const space = this.spaces.at(slot.position);
         return space === 0 ? null : new Id<Expression>(space - 1);
+    }
+
+    // A Keep alone can discharge a storage end after a suspension emptied it.
+    trackedSpace(slot: SlotId): ExpressionId | null {
+        return this.tracked.at(slot.position) === 0 ? null : this.space(slot);
     }
 
     variable(slot: SlotId): ExpressionId {
@@ -297,7 +422,38 @@ export class Frame {
         return new Open(behind(this.link.tree, name, value.held), value.type, value.held, true, value.moves);
     }
 
+    beginHandler(this: mut<Frame>): void {
+        const start = new ProtectedRegion(this.starts.count(), this.written(), this.declarations.count());
+        appendRow(this.regions, start);
+    }
+
+    private inHandler(): boolean {
+        const count = rowCount(this.regions);
+        return count > 0 && rowAt(this.regions, count - 1).depth === this.starts.count();
+    }
+
+    endHandler(this: mut<Frame>): IdList<Statement> {
+        if (!this.inHandler()) throw new Error("Private handler ends in another block");
+        this.flush();
+        const region = popRow(this.regions);
+        const body = this.cut(region.body);
+        if (!this.inHandler()) {
+            for (let i = region.declarations; i < this.declarations.count(); i += 1) this.statements.append(this.declarations.at(i));
+            this.declarations.truncate(region.declarations);
+        }
+        return move(body);
+    }
+
     private append(this: mut<Frame>, statement: Statement): void {
+        if (is<Variable>(statement) && this.inHandler()) {
+            const local = new Variable(statement.binding, statement.type, null);
+            this.declarations.append(this.link.tree.addStatement(local));
+            const value = statement.value;
+            if (value === null) return;
+            const target = reference(this.link.tree, statement.binding);
+            this.statements.append(this.link.tree.addStatement(new Assign(target, value)));
+            return;
+        }
         const id = this.link.tree.addStatement(statement);
         this.statements.append(id);
     }
@@ -330,9 +486,8 @@ export class Frame {
                 if (is<Variable>(last) && last.binding.same(row.binding)) return;
             }
         } else if (is<Member>(row) && this.fields.count() !== 0) {
-            const base = this.link.tree.expressions.at(row.value);
             const field = this.fields.row(this.fields.count() - 1);
-            if (is<Reference>(base) && base.binding.same(frame) && field.name === row.name) return;
+            if (row.value.same(frame) && field.name === row.name) return;
         }
         throw new Error("Expected storage at function entry or in the frame");
     }
@@ -361,6 +516,15 @@ export class Frame {
     }
 
     // A statement that is in the tree already.
+    when(this: mut<Frame>, test: ExpressionId, statements: IdList<Statement>): void {
+        const yes = this.link.tree.block(statements);
+        this.statement(new If(test, yes, null));
+    }
+
+    includeAll(this: mut<Frame>, statements: IdList<Statement>): void {
+        for (let position: uint32 = 0; position < statements.count(); position += 1) this.include(statements.at(position));
+    }
+
     include(this: mut<Frame>, statement: Id<Statement>): void {
         this.flush();
         this.statements.append(statement);
@@ -381,11 +545,26 @@ export class Frame {
         return this.cut(start);
     }
 
+    // The sequence or task keeps an erased address. Give the native
+    // storage shell a visible last use after every possible handle end.
+    retainCell(this: mut<Frame>, slot: ExpressionId): void {
+        this.requireEnclosing(slot);
+        if (this.suspends()) return;
+        const shell = take(this.link.tree, slot);
+        this.cells.append(this.link.tree.addStatement(new Evaluate(shell, false)));
+    }
+
     // The statements of a body that is complete.
     finish(this: mut<Frame>): Block {
-        if (this.starts.count() !== 0 || rowCount(this.open) !== 0) throw new Error("The body is not complete");
+        if (this.starts.count() !== 0 || rowCount(this.open) !== 0 || rowCount(this.regions) !== 0) throw new Error("The body is not complete");
         if (this.first.count() === 0) return this.link.tree.block(this.statements);
-        for (let i: uint32 = 0; i < this.statements.count(); i += 1) this.first.append(this.statements.at(i));
+        if (this.cells.count() !== 0) {
+            const body = this.link.tree.block(this.statements);
+            const cells = this.link.tree.block(this.cells);
+            this.first.append(this.link.tree.addStatement(new Protect(body, null, cells)));
+        } else {
+            for (let i: uint32 = 0; i < this.statements.count(); i += 1) this.first.append(this.statements.at(i));
+        }
         return this.link.tree.block(this.first);
     }
 }

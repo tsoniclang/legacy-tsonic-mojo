@@ -3,6 +3,8 @@ import type { ImplicitlyCopyable } from "@platform/core";
 import type { Binding } from "./binding.js";
 import type { Block } from "./block.js";
 import type { Expression } from "./expression.js";
+import type { Routine } from "./routine.js";
+import type { Run } from "./run.js";
 import type { Type } from "./type.js";
 
 // `used` is false if the expression has a value that nothing needs. Mojo wants to see that in the text.
@@ -51,14 +53,29 @@ export class Raise implements ImplicitlyCopyable {
 }
 
 export class If implements ImplicitlyCopyable {
+    compileTime: boolean;
     readonly test: Id<Expression>;
     readonly yes: Block;
     readonly no: Block | null;
 
     constructor(test: Id<Expression>, yes: Block, no: Block | null) {
+        this.compileTime = false;
         this.test = test;
         this.yes = yes;
         this.no = no;
+    }
+}
+
+// A read round with a binding supplied by the collection.
+export class For implements ImplicitlyCopyable {
+    readonly binding: Id<Binding>;
+    readonly view: Id<Expression>;
+    readonly body: Block;
+
+    constructor(binding: Id<Binding>, view: Id<Expression>, body: Block) {
+        this.binding = binding;
+        this.view = view;
+        this.body = body;
     }
 }
 
@@ -110,18 +127,31 @@ export type { Jump };
 export const jumpBreak = new Jump("break");
 export const jumpContinue = new Jump("continue");
 
-// A nested nullary function capturing the values it uses.
+// A kernel takes its captures by value. A round reads the listed inputs
+// and can change its other captures for the duration of the call.
 export class Capturing implements ImplicitlyCopyable {
     readonly binding: Id<Binding>;
-    readonly body: Block;
+    readonly routine: Routine;
+    readonly reads: Run<Binding> | null;
 
-    constructor(binding: Id<Binding>, body: Block) {
+    constructor(binding: Id<Binding>, routine: Routine, reads: Run<Binding> | null) {
         this.binding = binding;
-        this.body = body;
+        this.routine = routine;
+        this.reads = reads;
     }
 }
 
 // A variable or reference whose type follows from its initializer.
+// One consuming call binds its tuple members together, in field order.
+export class Destructure implements ImplicitlyCopyable {
+    readonly bindings: Run<Binding>;
+    readonly value: Id<Expression>;
+    constructor(bindings: Run<Binding>, value: Id<Expression>) {
+        this.bindings = bindings;
+        this.value = value;
+    }
+}
+
 export class Inferred implements ImplicitlyCopyable {
     readonly binding: Id<Binding>;
     readonly value: Id<Expression>;
@@ -134,4 +164,23 @@ export class Inferred implements ImplicitlyCopyable {
     }
 }
 
-export type Statement = Capturing | Inferred | Evaluate | Variable | Assign | Return | Raise | If | While | Protect | Jump;
+export class MatchCase implements ImplicitlyCopyable {
+    readonly key: Id<Expression>;
+    readonly body: Block;
+
+    constructor(key: Id<Expression>, body: Block) { this.key = key; this.body = body; }
+}
+
+export class Match implements ImplicitlyCopyable {
+    readonly subject: Id<Expression>;
+    readonly cases: Run<MatchCase>;
+    readonly otherwise: Block;
+
+    constructor(subject: Id<Expression>, cases: Run<MatchCase>, otherwise: Block) {
+        this.subject = subject;
+        this.cases = cases;
+        this.otherwise = otherwise;
+    }
+}
+
+export type Statement = Match | Capturing | Destructure | Inferred | Evaluate | Variable | Assign | Return | Raise | If | For | While | Protect | Jump;

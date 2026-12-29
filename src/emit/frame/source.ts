@@ -1,24 +1,34 @@
+import { chain, type Chain } from "@program/reads/chain";
 import { Id } from "@base/identity/id";
 import { type Uint32Vector, zeros } from "@base/identity/uint32-vector";
+import { readSlot } from "../slots/access.js";
 import { Handlers } from "../../layout/raising.js";
+import { NoEnd } from "@core/storage/layout";
+import type { TypeId } from "@types/rows/type-rows";
 import type { Body } from "@core/bodies/body";
 import { Widen } from "@core/operations/build";
+import { nameCrossings } from "./projection.js";
 import { Fillers } from "@core/bodies/fillers";
 import { Call } from "@core/operations/call";
+import { Stays } from "@program/targets/control/stays";
 import { frameBody, makerOf } from "@program/targets/control/frames";
-import { Advance, Await, Element, Entry, Protect } from "@core/operations/control";
+import { Advance, Await, Choose, Element, Loop, Protect } from "@core/operations/control";
 import { taskForm, type BodyForm } from "@core/bodies/function";
 import { resultOf, returnedTo } from "@core/bodies/inputs";
 import type { OperationId } from "@core/operations/operation";
-import { FieldStep, type Place, type PlaceId, SharedStep, TargetStep } from "@core/storage/place";
+import { ElementStep, FieldStep, type Place, type PlaceId, SharedStep, TargetStep } from "@core/storage/place";
 import { type Action, RunEnd } from "@core/bodies/release";
 import { InputSlot, type Slot, type SlotId, SlotUse, temporarySlot } from "@core/storage/slot";
 import { Borrow, Copy, Move, Pin } from "@core/operations/transfer";
 import type { Verified } from "@core/bodies/verified";
-import { type borrow, is, move, type mut, type uint32 } from "@platform/core";
+import { type borrow, is, move, type mut, type origins, type uint32 } from "@platform/core";
+import { guard } from "@program/reads/guard";
+import { LoopBody } from "@core/bodies/release";
 import { late, nesting, type Nesting, Site } from "@program/reads/nesting";
 import type { Program } from "@program/rows/program";
-import { kindArray, kindCallable, kindList } from "@types/domains/domains";
+import { kindArray, kindCallable, kindList, kindSequence } from "@types/domains/domains";
+import { returnedPosition } from "../../selection/paths.js";
+import type { ElementForm } from "../../selection/elements.js";
 import type { Layout } from "../../layout/layout.js";
 import { plainType } from "../../layout/shape.js";
 
@@ -44,9 +54,17 @@ class Placements {
                 const at = this.nesting.at(new Site(id, use.order));
                 if (at === null) continue;
                 const original = at.original;
-                if (original !== null && original.via.count === 0) this.places.replace(original.copy.position, 1);
+                if (original !== null) {
+                    const via = original.via;
+                    // The original place can supply the final read through a loan
+                    // even when the producer must remain at its own position.
+                    if (via.count === 0 || (via.count === 1 && is<Borrow>(code.body.row(this.nesting.via(via, 0)).operation))) {
+                        this.places.replace(original.copy.position, 1);
+                    }
+                }
                 if (!at.here) continue;
-                const slot = resultOf(code.body.row(at.producer).operation);
+                // A switch test can come from Write, which has no result member.
+                const slot = is<Choose>(code.body.row(id).operation) ? readSlot(code, use) : resultOf(code.body.row(at.producer).operation);
                 if (slot !== null && temporary(code.body, slot)) this.nested.replace(slot.position, 1);
             }
         }
@@ -60,12 +78,18 @@ export class Source {
     readonly program: borrow<Program, program>;
     readonly layout: borrow<Layout, layout>;
     readonly code: borrow<Verified, code>;
+    readonly fillers: origins<Fillers, code>;
     readonly handlers: Handlers;
     // The number of the body in `BodyList`, and whether the loop of the thread is its first input.
     readonly body: uint32;
     readonly looped: boolean;
+    visits: boolean;
+    private requests: Uint32Vector;
+    // The consuming entry of a synchronous producer has no resume points.
+    running: boolean;
     readonly form: BodyForm;
     private readonly tasks: Uint32Vector;
+    private localRecords: Uint32Vector;
     // The object that a constructor makes, or null.
     readonly object: SlotId | null;
     private readonly placements: Placements;
@@ -75,6 +99,10 @@ export class Source {
     private kept: Uint32Vector;
     // Temporaries that a union takes over.
     private arms: Uint32Vector;
+    elements: ElementForm | null;
+    method: boolean;
+    returnsPosition: boolean;
+    private forwards: Uint32Vector;
     // Results of a `Pin`. They hold nothing.
     private pins: Uint32Vector;
     // Results that are `null` and become a union. What gives them is a statement, and the union needs no value.
@@ -85,22 +113,31 @@ export class Source {
         this.program = program;
         this.layout = layout;
         this.code = code;
-        this.handlers = new Handlers(code);
+        this.handlers = new Handlers(code, layout.native);
         this.body = body;
         this.looped = layout.looped(body);
+        this.running = false;
         this.form = layout.bodies.form(program, body);
-        this.tasks = this.form.waits ? producers(program, layout, code) : zeros(0);
+        this.fillers = new Fillers(code.body);
+        this.tasks = this.form.waits ? producers(program, layout, code, this.fillers) : zeros(0);
         this.object = this.form.receiver;
         this.placements = new Placements(code);
         this.names = zeros(count);
         this.kept = zeros(count);
         this.arms = zeros(count);
+        this.elements = null;
+        this.method = false;
+        this.returnsPosition = false;
+        this.forwards = zeros(0);
         this.pins = zeros(count);
         this.nulls = zeros(count);
+        this.localRecords = zeros(0);
+        this.visits = false;
+        this.requests = zeros(0);
         for (let position: uint32 = 0; position < code.actionCount(); position += 1) this.end(new Id<Action>(position));
-        const fillers = new Fillers(code.body);
         for (let id = code.nextReached(0); id !== null; id = code.nextReached(id.position + 1)) {
             const operation = code.body.row(id).operation;
+            if (is<Loop>(operation) && layout.frames.walk(body, id, this.form.yields)) this.visits = true;
             // Mojo follows the rest of a value only in a variable.
             if (is<Move>(operation)) this.keep(operation.place);
             if (is<Borrow>(operation)) this.stand(operation.place, false);
@@ -113,15 +150,64 @@ export class Source {
                 this.kept.replace(operation.source.position, 1);
                 const item = operation.item;
                 if (is<Element>(item)) this.kept.replace(item.at.position, 1);
-                if (is<Entry>(item)) this.kept.replace(item.at.position, 1);
             }
+            if (is<Call>(operation) && operation.result !== null && this.localRecords.count() === 0
+                && program.types.kind(code.body.slot(operation.result).type).same(kindSequence)) this.localRecords = containedInputs(program, code);
             // A sequence comes back into its slot.
             const back = returnedTo(operation);
             if (back !== null) this.kept.replace(back.position, 1);
             if (is<Pin>(operation)) this.pins.replace(operation.result.position, 1);
-            else if (is<Borrow>(operation) && fillers.loan(operation.result) !== null) this.name(code.body, operation.place, operation.result, false);
+            else if (is<Borrow>(operation) && this.fillers.loan(operation.result) !== null) this.name(code.body, operation.place, operation.result, false);
+        }
+        if (this.suspends()) nameCrossings(code, this.fillers, this.names, this.kept);
+    }
+
+    returnPositions(this: mut<Source>): void {
+        this.returnsPosition = true;
+        for (let id = this.code.nextReached(0); id !== null; id = this.code.nextReached(id.position + 1)) {
+            const selected = returnedPosition(this.code, id);
+            if (selected === null) continue;
+            const result = selected.forward;
+            if (result !== null) {
+                if (this.forwards.count() === 0) this.forwards = zeros(this.code.body.slotCount());
+                this.forwards.replace(result.position, 1);
+                this.names.replace(result.position, 0);
+                this.kept.replace(result.position, 1);
+                continue;
+            }
+            const from = this.code.body.row(selected.grant).operation;
+            if (!is<Borrow>(from)) continue;
+            const steps = this.code.body.place(from.place).steps;
+            for (let i: uint32 = 1; i < steps.count; i += 1) {
+                const step = this.code.body.step(this.code.body.at(steps, i));
+                if (!is<ElementStep>(step) || !is<Id<Slot>>(step.index)) continue;
+                this.names.replace(step.index.position, 0);
+                this.kept.replace(step.index.position, 1);
+            }
         }
     }
+
+    forwardsPosition(slot: SlotId | null): boolean {
+        return slot !== null && this.forwards.count() !== 0 && this.forwards.at(slot.position) !== 0;
+    }
+
+    cases(choice: OperationId): Chain | null { return chain(this.program, this.code, this.placements.nesting, choice); }
+
+    header(loop: OperationId): boolean {
+        const answer = guard(this.code, this.placements.nesting, loop);
+        return answer !== null && is<LoopBody>(answer.phase);
+    }
+
+    holdsInputs(call: OperationId): boolean {
+        return this.localRecords.count() !== 0 && this.localRecords.at(call.position) !== 0;
+    }
+
+    requireRequests(this: mut<Source>, loop: OperationId): void {
+        if (this.requests.count() === 0) this.requests = zeros(this.code.body.operationCount());
+        this.requests.replace(loop.position, 1);
+    }
+
+    needsRequests(loop: OperationId): boolean { return this.requests.count() !== 0 && this.requests.at(loop.position) !== 0; }
 
     private widen(this: mut<Source>, id: OperationId, value: SlotId): void {
         this.arms.replace(value.position, 1);
@@ -165,6 +251,12 @@ export class Source {
         return false;
     }
 
+    // Native storage can need a destructor even when the checked program
+    // gives the copy no end. In that case Mojo must keep its own destructor.
+    manual(type: TypeId): boolean {
+        return this.layout.releasing.has(type) && !is<NoEnd>(this.program.cleanup(type));
+    }
+
     // A planned release of a type without a hook. The nesting of the shared compiler does not see it.
     private end(this: mut<Source>, id: Id<Action>): void {
         const work = this.code.action(id).work;
@@ -194,6 +286,8 @@ export class Source {
     }
 
     // A temporary that is a field of the frame is not written where it is used.
+    // A prepared suffix must have its own value even if the original copy could have been a loan.
+    materialize(this: mut<Source>, slot: SlotId): void { this.names.replace(slot.position, 0); }
     hold(this: mut<Source>, slot: SlotId): void { this.kept.replace(slot.position, 1); }
 
     // Whether the ways out of the body of this `try` go on behind it.
@@ -210,7 +304,7 @@ export class Source {
     }
 
     // Whether the body has a frame.
-    suspends(): boolean { return this.form.waits || this.form.yields; }
+    suspends(): boolean { return !this.running && (this.form.waits || this.form.yields); }
 
     slot(id: SlotId): Slot { return this.code.body.slot(id); }
     place(id: PlaceId): Place { return this.code.body.place(id); }
@@ -240,14 +334,13 @@ export class Source {
     }
     // Whether nobody uses what the operation computes.
     spared(id: OperationId): boolean { return this.placements.nesting.spares(id); }
-    fails(id: OperationId): boolean { return this.code.fails(id); }
+    fails(id: OperationId): boolean { return this.code.fails(id) && !this.layout.native.infallible(this.code, id); }
     completes(id: OperationId): boolean { return this.code.completes(id); }
 }
 
 // Only a call with a known frame type can deliver and free its frame directly.
-function producers(program: Program, layout: Layout, code: Verified): Uint32Vector {
+function producers(program: Program, layout: Layout, code: Verified, fillers: Fillers): Uint32Vector {
     const rows: borrow<Body> = code.body;
-    const fillers = new Fillers(rows);
     let tasks = zeros(rows.slotCount());
     for (let id = code.nextReached(0); id !== null; id = code.nextReached(id.position + 1)) {
         const op = rows.row(id).operation;
@@ -262,4 +355,16 @@ function producers(program: Program, layout: Layout, code: Verified): Uint32Vect
         if (body !== null && layout.bodies.form(program, body).same(taskForm)) tasks.replace(task.position, body + 1);
     }
     return move(tasks);
+}
+
+// Fixed records carry no child activation, including in recursive calls.
+function containedInputs(program: Program, code: Verified): Uint32Vector {
+    const stays = new Stays(code);
+    let local = zeros(code.body.operationCount());
+    for (let id = code.nextReached(0); id !== null; id = code.nextReached(id.position + 1)) {
+        const op = code.body.row(id).operation;
+        if (!is<Call>(op) || op.result === null || !program.types.kind(code.body.slot(op.result).type).same(kindSequence)) continue;
+        if (stays.inside(program, id)) local.replace(id.position, 1);
+    }
+    return move(local);
 }

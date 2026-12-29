@@ -1,18 +1,16 @@
-import type { IdList } from "@base/identity/list";
-import type { Origin } from "@core/storage/origin";
-import type { OutputOrder } from "./exports.js";
+import { NativeCalls } from "../layout/raising.js";
 import { Id } from "@base/identity/id";
+import { IdList } from "@base/identity/list";
 import { PairIndex } from "@base/identity/pair-index";
 import { TextIndex } from "@base/text/text-index";
 import { Uint32Vector, zeros } from "@base/identity/uint32-vector";
 import type { ExternalId, ExternalKey } from "@core/storage/key";
 import type { ClassLayout } from "@core/storage/layout";
-import { type borrow, Error, type ImplicitlyCopyable, move, type mut, type owned, type uint32 } from "@platform/core";
+import { type borrow, Error, type ImplicitlyCopyable, is, move, type mut, type owned, type uint32 } from "@platform/core";
 import { appendRow, createList, type List, replaceRow, rowAt, rowCount } from "@platform/list";
 import type { Program } from "@program/rows/program";
-import { Refusal, siteOf } from "@program/targets/refusal";
-import { Supply } from "@program/targets/supply";
-import { kindAsyncSequence, kindCallable } from "@types/domains/domains";
+import { boundFresh, boundReceiver } from "@source/external";
+import { kindCallable } from "@types/domains/domains";
 import type { External } from "@program/rows/boundary";
 import type { TypeId, TypeRow } from "@types/rows/type-rows";
 import { bindingType } from "@program/types/type-contents";
@@ -67,6 +65,40 @@ export class FunctionLink implements ImplicitlyCopyable {
         this.conversions = conversions;
         this.needs = needs;
     }
+}
+
+// A checked operation has no companion file, native parameter list or conversions.
+export class RuntimeLink implements ImplicitlyCopyable {
+    readonly role: string;
+    readonly needs: Needs;
+
+    constructor(role: string, needs: Needs) {
+        this.role = role;
+        this.needs = needs;
+    }
+}
+
+// Only the command can verify the selected archive. The declaration owns the ABI.
+export class ArchiveLink implements ImplicitlyCopyable {
+    readonly symbol: string;
+
+    constructor(symbol: string) { this.symbol = symbol; }
+}
+
+function operation(role: string): RuntimeLink | null {
+    if (role === "failure.host") return new RuntimeLink(role, new Needs(true, false, null));
+    if (role === "task.suspend" || role === "task.background" || role === "task.spawn") return new RuntimeLink(role, new Needs(true, true, null));
+    if (role === "pointer.heapAllocate" || role === "thread.spawn" || role === "thread.join") {
+        return new RuntimeLink(role, new Needs(true, false, null));
+    }
+    if (role === "loop.idle") return new RuntimeLink(role, new Needs(true, true, null));
+    if (role === "diagnostics.stack" || role === "pointer.freeBlock" || role === "pointer.copyPrefix") return new RuntimeLink(role, nothing);
+    if (role === "failure.damaged" || role === "failure.detail" || role === "failure.claim") return new RuntimeLink(role, nothing);
+    if (role === "target.linux" || role === "pointer.address" || role === "pointer.cast" || role === "pointer.read"
+        || role === "pointer.write" || role === "pointer.offset") {
+        return new RuntimeLink(role, nothing);
+    }
+    return null;
 }
 
 // The struct behind a class without bodies.
@@ -130,6 +162,9 @@ export function argument(program: Program, site: External, bound: TypeBound): Ty
 
 // The links that the caller gives, each with the id of its function or class.
 export class SuppliedLinks {
+    private archives: PairIndex;
+    private signatures: List<string>;
+    private phantom: TextIndex;
     bounds: List<Bound>;
     required: List<TypeBound>;
     explicit: PairIndex;
@@ -141,6 +176,9 @@ export class SuppliedLinks {
     private types: List<TypeLink>;
 
     constructor() {
+        this.archives = new PairIndex();
+        this.signatures = createList<string>();
+        this.phantom = new TextIndex(0xffff_fff0);
         this.bounds = createList<Bound>();
         this.required = createList<TypeBound>();
         this.explicit = new PairIndex();
@@ -151,6 +189,12 @@ export class SuppliedLinks {
         this.typeIds = new TextIndex(0xffff_fff0);
         this.types = createList<TypeLink>();
     }
+
+    archive(this: mut<SuppliedLinks>, id: ExternalId): void {
+        this.archives.insert(id.position, 0, 1);
+    }
+
+    verified(id: ExternalId): boolean { return this.archives.lookup(id.position, 0) !== null; }
 
     trait(this: mut<SuppliedLinks>, id: string, name: string): void {
         appendRow(this.traits, new Conformance(id, name));
@@ -165,6 +209,7 @@ export class SuppliedLinks {
     }
 
     add(this: mut<SuppliedLinks>, id: string, module: string, owner: string | null, name: string): void {
+        appendRow(this.signatures, "");
         appendRow(this.ids, id);
         appendRow(this.rows, new FunctionLink(module, owner, name, this.conversions.count(), nothing));
     }
@@ -173,6 +218,32 @@ export class SuppliedLinks {
         const count = rowCount(this.rows);
         if (count === 0) throw new Error("A callback needs a function link");
         appendRow(this.bounds, new Bound(count - 1, input, trait));
+    }
+
+    // A documented wait set has only the runtime set. The type parameter has no stored value.
+    unstored(this: mut<SuppliedLinks>, id: string): void {
+        if (this.phantom.intern(id) === null) throw new Error("Too many native wait sets");
+    }
+
+    stores(id: string): boolean { return this.phantom.lookup(id) === null; }
+
+    boundary(this: mut<SuppliedLinks>, form: string): void {
+        const last = rowCount(this.signatures) - 1;
+        replaceRow(this.signatures, last, form);
+    }
+
+    layoutQuery(position: uint32): boolean { return rowAt(this.signatures, position) === "layout"; }
+
+    compatible(position: uint32, site: External): boolean {
+        const form = rowAt(this.signatures, position);
+        if (form === "layout") return !site.signature.receiver && site.signature.inputs.count === 0 && site.application.actuals.count === 1;
+        const first: uint32 = site.signature.receiver ? 1 : 0;
+        if (site.signature.inputs.count === first) return form === "" || form === "notify";
+        const grant = site.rules.input(first).bound;
+        if (grant === null) return form === "";
+        if (grant.same(boundFresh)) return form === "fresh";
+        if (grant.same(boundReceiver)) return form === "receiver";
+        return false;
     }
 
     // The next conversion of the last function: one for each input, then one for the result.
@@ -217,9 +288,25 @@ export class Edge implements ImplicitlyCopyable {
     }
 }
 
+// A native parameter can take a numeric kind instead of the type itself.
+export class NativeParameter implements ImplicitlyCopyable {
+    readonly type: TypeId;
+    readonly dtype: boolean;
+
+    constructor(type: TypeId, dtype: boolean) {
+        this.type = type;
+        this.dtype = dtype;
+    }
+}
+
 // The link of each external function that the output uses.
 export class FunctionLinks {
-    private rows: List<FunctionLink>;
+    mixed: boolean;
+    background: TypeId | null;
+    subscription: TypeId | null;
+    workers: IdList<TypeRow>;
+    host: ExternalId | null;
+    private rows: List<FunctionLink | RuntimeLink | ArchiveLink>;
     // By external function: the position of its row plus one.
     private positions: Uint32Vector;
     private conversions: Uint32Vector;
@@ -231,9 +318,15 @@ export class FunctionLinks {
     private wrapped: PairIndex;
     private devices: PairIndex;
     private written: PairIndex;
+    private arguments: List<NativeParameter>;
 
     constructor(program: Program, supplied: SuppliedLinks) {
-        this.rows = createList<FunctionLink>();
+        this.host = null;
+        this.mixed = false;
+        this.workers = new IdList<TypeRow>();
+        this.background = null;
+        this.subscription = null;
+        this.rows = createList<FunctionLink | RuntimeLink | ArchiveLink>();
         this.positions = zeros(program.externals());
         this.conversions = new Uint32Vector(0xffff_ffff);
         for (let position: uint32 = 0; position < supplied.conversions.count(); position += 1) this.conversions.append(supplied.conversions.at(position));
@@ -244,11 +337,13 @@ export class FunctionLinks {
         this.wrapped = new PairIndex();
         this.devices = new PairIndex();
         this.written = new PairIndex();
+        this.arguments = createList<NativeParameter>();
     }
 
-    add(this: mut<FunctionLinks>, id: ExternalId, link: FunctionLink): void {
+    add(this: mut<FunctionLinks>, id: ExternalId, link: FunctionLink | RuntimeLink | ArchiveLink): void {
         appendRow(this.rows, link);
         this.positions.replace(id.position, rowCount(this.rows));
+        if (!is<FunctionLink>(link)) return;
         const state = link.needs.state;
         if (state !== null) this.states.intern(concat(concat(link.module, "."), state));
     }
@@ -262,26 +357,46 @@ export class FunctionLinks {
         return this.wrapped.insert(id.position, input, position) === null;
     }
 
-    parameters(this: mut<FunctionLinks>, program: Program, id: ExternalId, supplied: SuppliedLinks): boolean {
+    parameters(this: mut<FunctionLinks>, program: Program, id: ExternalId, supplied: SuppliedLinks, position: uint32): boolean {
+        // A layout query names its type only in the explicit application.
+        if (supplied.layoutQuery(position)) {
+            if (supplied.explicit.lookup(id.position, 0) !== null) return false;
+            const type = program.at(program.external(id).application.actuals, 0);
+            this.written.insert(id.position, 0, rowCount(this.arguments));
+            appendRow(this.arguments, new NativeParameter(type, false));
+            return true;
+        }
         for (let i: uint32 = 0; ; i += 1) {
             const at = supplied.explicit.lookup(id.position, i);
             if (at === null) return true;
             const bound: borrow<TypeBound> = rowAt(supplied.required, at);
             const type = argument(program, program.external(id), bound);
             if (type === null) return false;
-            this.written.insert(id.position, i, type.position);
+            this.written.insert(id.position, i, rowCount(this.arguments));
+            appendRow(this.arguments, new NativeParameter(type, bound.trait === "DType"));
         }
     }
 
-    parameter(id: ExternalId, position: uint32): TypeId | null {
+    parameter(id: ExternalId, position: uint32): NativeParameter | null {
         const type = this.written.lookup(id.position, position);
-        return type === null ? null : new Id<TypeRow>(type);
+        return type === null ? null : rowAt(this.arguments, type);
     }
 
     deviceBound(this: mut<FunctionLinks>, id: ExternalId, input: uint32, trait: TypeLink): boolean {
         if (this.devices.insert(id.position, input, rowCount(this.types)) !== null) return false;
         appendRow(this.types, trait);
         return true;
+    }
+
+    missingDeviceCallback(program: Program, id: ExternalId): boolean {
+        const external = program.external(id);
+        if (external.rules.effects.device === null) return false;
+        const inputs = external.signature.inputs;
+        for (let i: uint32 = 0; i < inputs.count; i += 1) {
+            if (!program.types.kind(program.input(program.at(inputs, i)).type).same(kindCallable)) continue;
+            if (this.devices.lookup(id.position, i) === null) return true;
+        }
+        return false;
     }
 
     deviceTrait(id: ExternalId, input: uint32): TypeLink {
@@ -297,12 +412,79 @@ export class FunctionLinks {
         return position === null ? null : rowAt(this.edges, position).name;
     }
 
+    special(this: mut<FunctionLinks>, program: Program, id: ExternalId, supplied: SuppliedLinks): string | null {
+        const effects = program.external(id).rules.effects;
+        const foreign = effects.foreign;
+        if (foreign !== null) {
+            if (!supplied.verified(id)) return concat("Unverified archive for ", foreign.symbol);
+            this.add(id, new ArchiveLink(foreign.symbol));
+            return null;
+        }
+        const role = effects.runtime;
+        if (role === null) throw new Error("Expected a runtime role or archive symbol");
+        if (role === "process.slot") return "this target has no safe value for the whole process";
+        const selected = operation(role);
+        if (selected === null) return concat("No Mojo runtime operation for ", role);
+        if (role === "failure.host") this.host = id;
+        if (role === "task.suspend" || role === "task.background" || role === "task.spawn") {
+            this.mixed = true;
+            this.states.intern("@suspend.serial");
+            this.states.intern("@suspend.answers");
+            this.states.intern("@suspend.consumers");
+            this.states.intern("@suspend.background");
+            if (role === "task.suspend") this.subscription = program.external(id).signature.result;
+            if (role === "task.background") this.background = program.external(id).signature.result;
+            if (role === "task.spawn") {
+                const result = program.external(id).signature.result;
+                this.workers.append(result);
+                this.states.intern(concat("@worker.", decimal(result.position)));
+                this.states.intern("@suspend.locations");
+            }
+        }
+        this.add(id, selected);
+        return null;
+    }
+
+    selectType(this: mut<FunctionLinks>, program: Program, supplied: SuppliedLinks, key: TypeId): string | null {
+        const layout: borrow<ClassLayout | null> = program.classLayout(key);
+        if (layout === null || layout.form.external === null) throw new Error("A selected native type needs its external id");
+        const link = supplied.typeOf(layout.form.external);
+        const role = layout.form.runtime;
+        if (role !== null) {
+            if (link !== null) return concat("Two links for ", role);
+            if (role === "pointer.Pointer" || role === "thread.handle") return null;
+            return concat("No Mojo runtime type for ", role);
+        }
+        if (link === null) return concat("No link for ", layout.form.external);
+        this.addType(key.position, link);
+        return null;
+    }
+
     addType(this: mut<FunctionLinks>, type: uint32, link: TypeLink): void {
         appendRow(this.types, link);
         this.classes.replace(type, rowCount(this.types));
     }
 
+    // A runtime raise already has the selected report. Only foreign errors need a translation.
+    translates(id: ExternalId): boolean {
+        const row = this.binding(id);
+        return is<FunctionLink>(row) && row.needs.raises;
+    }
+
+    needs(id: ExternalId): Needs {
+        const row = this.binding(id);
+        if (is<ArchiveLink>(row)) return nothing;
+        if (is<RuntimeLink>(row)) return row.needs;
+        return row.needs;
+    }
+
     at(id: ExternalId): FunctionLink {
+        const row = this.binding(id);
+        if (!is<FunctionLink>(row)) throw new Error("Expected a module binding");
+        return row;
+    }
+
+    binding(id: ExternalId): FunctionLink | RuntimeLink | ArchiveLink {
         const position = this.positions.at(id.position);
         if (position === 0) throw new Error("An external function that was not found before");
         return rowAt(this.rows, position - 1);
@@ -327,72 +509,27 @@ export class FunctionLinks {
         return position;
     }
 
+    // The owner moves a single concrete entry frame in and out at resume and close.
+    reserveEntry(this: mut<FunctionLinks>): void { this.states.intern("@entry.frame"); }
+
+    reserveTask(this: mut<FunctionLinks>, body: uint32, result: TypeId): void {
+        this.states.intern(concat("@coroutine.", decimal(body)));
+        this.states.intern(concat("@answer.", decimal(result.position)));
+    }
+
     // The callback table follows all states of native libraries.
     afterStates(): uint32 { return this.states.count(); }
 
-    // By external function: 1 if a call gives the loop of the thread.
-    looped(): Uint32Vector {
-        let result = zeros(this.positions.count());
-        for (let position: uint32 = 0; position < result.count(); position += 1) {
+    // Keep the runtime and failure requirements of the selected native entries.
+    calls(): NativeCalls {
+        let result = new NativeCalls(this.positions.count());
+        for (let position: uint32 = 0; position < this.positions.count(); position += 1) {
             const row = this.positions.at(position);
             if (row === 0) continue;
-            const link = rowAt(this.rows, row - 1);
-            if (link.needs.looped || link.needs.state !== null) result.replace(position, 1);
+            const needs = this.needs(new Id<ExternalKey>(position));
+            if (needs.looped || needs.state !== null) result.looped.replace(position, 1);
+            if (!needs.raises) result.nonraising.replace(position, 1);
         }
         return move(result);
     }
-}
-
-// Finds the link of each function in `used`. `origins` has the first use of each.
-export function selectLinks(program: Program, order: OutputOrder, supplied: SuppliedLinks): FunctionLinks | Refusal {
-    const used: borrow<IdList<ExternalKey>> = order.externals;
-    const origins: borrow<List<Origin>> = order.origins;
-    const supply = new Supply(program, used, supplied.ids);
-    let result = new FunctionLinks(program, supplied);
-    for (let position: uint32 = 0; position < used.count(); position += 1) {
-        const id: Id<ExternalKey> = used.at(position);
-        const rules = program.external(id).rules.id;
-        const found = supply.at(position);
-        if (found === null) return new Refusal("MOJO_LINK", concat("No link for ", rules), siteOf(program, rowAt(origins, position)));
-        if (supply.repeated(position)) return new Refusal("MOJO_LINK", concat("Two links for ", rules), siteOf(program, rowAt(origins, position)));
-        if (program.types.kind(program.external(id).signature.result).same(kindAsyncSequence)) {
-            return new Refusal("MOJO_LINK", "A native AsyncSequence result needs a pending item and a close protocol", siteOf(program, rowAt(origins, position)));
-        }
-        result.add(id, rowAt(supplied.rows, found));
-        if (!result.parameters(program, id, supplied)) {
-            return new Refusal("MOJO_LINK", "Missing explicit native parameter", siteOf(program, rowAt(origins, position)));
-        }
-        const inputs = program.external(id).signature.inputs;
-        for (let i: uint32 = 0; i < rowCount(supplied.bounds); i += 1) {
-            const bound = rowAt(supplied.bounds, i);
-            if (bound.row !== found) continue;
-            if (bound.input >= inputs.count) return new Refusal("MOJO_LINK", "Missing callback input", siteOf(program, rowAt(origins, position)));
-            const input = program.input(program.at(inputs, bound.input));
-            if (!program.types.kind(input.type).same(kindCallable)) return new Refusal("MOJO_LINK", "Expected a function input", siteOf(program, rowAt(origins, position)));
-            if (program.external(id).rules.effects.device !== null) {
-                if (result.deviceBound(id, bound.input, bound.trait)) continue;
-                return new Refusal("MOJO_LINK", "Duplicate device callback input", siteOf(program, rowAt(origins, position)));
-            }
-            const name = concat("Edge_", decimal(rowCount(result.edges) + 1));
-            const edge = new Edge(input.type.position, bound.trait, input.content.owned(), name);
-            if (!result.bind(id, bound.input, edge)) {
-                return new Refusal("MOJO_LINK", "Duplicate native callback input", siteOf(program, rowAt(origins, position)));
-            }
-        }
-    }
-    return linkedTypes(program, move(result), supplied, order);
-}
-
-function linkedTypes(program: Program, links: owned<FunctionLinks>, supplied: SuppliedLinks, order: OutputOrder): FunctionLinks | Refusal {
-    for (let position: uint32 = 0; position < program.types.count(); position += 1) {
-        if (order.types.at(position) === 0) continue;
-        const layout: borrow<ClassLayout | null> = program.classLayout(new Id<TypeRow>(position));
-        if (layout === null) continue;
-        const id = layout.form.external;
-        if (id === null) continue;
-        const link = supplied.typeOf(id);
-        if (link === null) return new Refusal("MOJO_LINK", concat("No link for ", id), siteOf(program, layout.origin));
-        links.addType(layout.type.position, link);
-    }
-    return move(links);
 }

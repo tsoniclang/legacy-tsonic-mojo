@@ -5,7 +5,8 @@ import { type ImplicitlyCopyable, is, type uint32 } from "@platform/core";
 import type { Selection } from "@program/targets/selection/selection";
 import type { Program } from "@program/rows/program";
 import { rowAt, rowCount } from "@platform/list";
-import { type Kind, kindAtomic, kindMutex, kindSlice, kindUnion } from "@types/domains/domains";
+import { UnsafeCell, Word } from "@types/rows/carrier";
+import { type Kind, kindSlice, kindUnion } from "@types/domains/domains";
 import type { TypeId, TypeRow } from "@types/rows/type-rows";
 import { foreignClassName } from "./release.js";
 import { absence, dispatched, onlyArm, scalar, scalarUnion } from "./union.js";
@@ -71,8 +72,8 @@ export class Loans {
             const type = rowAt(selection.demand, i).subject;
             if (!is<Id<TypeRow>>(type)) continue;
             const position = type.position;
-            const kind = program.types.kind(type);
-            if (kind.same(kindAtomic) || kind.same(kindMutex)) this.cells.replace(position, 1);
+            const carrier = program.types.carrier(type);
+            if (carrier !== null && (is<UnsafeCell>(carrier.kind) || is<Word>(carrier.kind))) this.cells.replace(position, 1);
             if (foreignClassName(program, type) !== null) this.kept.replace(position, 1);
         }
         places.spread(this.kept);

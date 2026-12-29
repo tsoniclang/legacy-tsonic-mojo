@@ -16,6 +16,7 @@ import { intrinsicNever, intrinsicNoneType } from "../../tree/intrinsic.js";
 import { Evaluate } from "../../tree/statement.js";
 import { applied, appliedTo, runtimeCall } from "../adapters/apply.js";
 import { giveLoop } from "../operations/closure.js";
+import { readView } from "../types/receiver.js";
 import { requirement, valueOf } from "../types/dispatch.js";
 import { type ExpressionId, invoke, member } from "../frame/expression.js";
 import { type Frame, Result } from "../frame/frame.js";
@@ -57,6 +58,13 @@ export function view(frame: mut<Frame>, source: Source, variables: Variables, op
     const type = source.slot(operation.result).type;
     const concrete = source.program.delivery(operation.delivery).concrete;
     const slice = source.program.types.kind(concrete).same(kindSlice);
+    if (frame.link.names.callables.receivers(type) !== 0) {
+        const given = operation.value;
+        const place = is<Id<Constant>>(given) ? taken(frame, source, given) : slotValue(frame, source, given);
+        const number = frame.link.names.callables.delivery(operation.delivery);
+        const view = readView(frame.link, type, number, place, slice);
+        return give(frame, source, variables, operation.result, new Result(view, false));
+    }
     const value = slice ? sliceView(frame, source, operation, type, concrete) : objectView(frame, source, operation, type);
     give(frame, source, variables, operation.result, new Result(value, false));
 }
@@ -86,7 +94,7 @@ export function viewCall(frame: mut<Frame>, source: Source, variables: Variables
     const target = operation.target;
     if (!is<SlotTarget>(target)) throw new Error("Expected a call through an interface");
     const type = inputType(source, operation, 0);
-    if (rowCount(frame.link.names.callables.of(type)) === 0) {
+    if (!frame.link.layout.outside.gives(type) && rowCount(frame.link.names.callables.of(type)) === 0) {
         const never = nobody(frame, source, id, operation);
         return finish(frame, source, variables, id, never);
     }

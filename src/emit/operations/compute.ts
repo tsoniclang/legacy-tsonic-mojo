@@ -1,25 +1,24 @@
 import { Id } from "@base/identity/id";
-import { Arithmetic, Bound, Compare, type Compute, Convert, Find, Not, OpenCompute, Test, Unary } from "@core/operations/compute";
+import { Arithmetic, Bound, Compare, type Compute, Convert, Not, Test, Unary } from "@core/operations/compute";
 import type { OperationId } from "@core/operations/operation";
 import type { Constant } from "@core/storage/constant";
 import type { SlotId } from "@core/storage/slot";
 import { NumericDomain } from "@names/declarations/standard";
 import { Error, is, type mut } from "@platform/core";
 import { opDivide, opRemainder } from "@syntax/tokens/operators";
-import { compareIdentity, compareText, NumericOperation, PlainSubject, positions } from "@types/domains/operators";
-import { runtimeCompareplaces, runtimeSameobject, runtimeSameplace } from "../../runtime/catalog.js";
+import { compareIdentity, compareText, PlainSubject } from "@types/domains/operators";
+import { runtimeSameobject } from "../../runtime/catalog.js";
 import type { Expression } from "../../tree/expression.js";
 import { intrinsicStaticString } from "../../tree/intrinsic.js";
-import { type BinaryOperator, operatorEqual, operatorIs, operatorIsNot, operatorNotEqual } from "../../tree/operator.js";
+import { type BinaryOperator, operatorEqual, operatorIs, operatorIsNot } from "../../tree/operator.js";
 import { deviceNumber } from "../adapters/numeric.js";
 import { division } from "../adapters/checks.js";
-import { runtimeCall2, runtimeCall3 } from "../adapters/apply.js";
+import { runtimeCall2 } from "../adapters/apply.js";
 import { negated } from "../control/control.js";
-import { binary, type ExpressionId, integer, invoke1 } from "../frame/expression.js";
+import { binary, type ExpressionId, invoke1 } from "../frame/expression.js";
 import { type Frame, literal, Result } from "../frame/frame.js";
 import type { Link } from "../frame/link.js";
-import { bound } from "./list.js";
-import { find } from "./map.js";
+import { bound } from "./element.js";
 import { arithmetic, convert, operands, relation, single } from "../values/number.js";
 import { give, operand } from "../slots/operand.js";
 import type { Source } from "../frame/source.js";
@@ -37,19 +36,7 @@ function identical(link: mut<Link>, operator: BinaryOperator, left: ExpressionId
     return operator.text === operatorEqual.text ? same : negated(link.tree, same);
 }
 
-// The places of two equal texts: `sameplace(a, b, place)`, or `compareplaces(a, b, place) < 0`.
-function ordered(link: mut<Link>, operator: BinaryOperator, left: ExpressionId, right: ExpressionId, place: ExpressionId): ExpressionId {
-    const equal = operator.same(operatorEqual);
-    if (equal || operator.same(operatorNotEqual)) {
-        const same = runtimeCall3(link, runtimeSameplace, left, right, place);
-        return equal ? same : negated(link.tree, same);
-    }
-    const order = runtimeCall3(link, runtimeCompareplaces, left, right, place);
-    const none = integer(link.tree, 0);
-    return binary(link.tree, operator, order, none);
-}
-
-function compared(frame: mut<Frame>, source: Source, id: OperationId, operation: Compare): ExpressionId {
+function compared(frame: mut<Frame>, source: Source, operation: Compare): ExpressionId {
     const subject = operation.subject;
     const left = operand(frame, source, operation.left);
     const right = operand(frame, source, operation.right);
@@ -66,10 +53,6 @@ function compared(frame: mut<Frame>, source: Source, id: OperationId, operation:
         }
         return identical(frame.link, operator, left, right);
     }
-    if (positions(subject)) {
-        const place = frame.link.place(source.code.body.row(id).origin);
-        return ordered(frame.link, operator, left, right, place);
-    }
     if (!subject.same(compareText) || !literal(frame.link.tree, left) || !literal(frame.link.tree, right)) {
         return binary(frame.link.tree, operator, left, right);
     }
@@ -79,10 +62,9 @@ function compared(frame: mut<Frame>, source: Source, id: OperationId, operation:
 }
 
 export function compute(frame: mut<Frame>, source: Source, variables: Variables, id: OperationId, operation: Compute): void {
-    if (is<OpenCompute>(operation)) throw new Error("A body of an instance has an operation of a template");
     if (is<Bound>(operation)) return bound(frame, source, id, operation);
     if (is<Test>(operation)) return test(frame, source, variables, operation);
-    if (is<Find>(operation)) return find(frame, source, variables, id, operation);
+    if (!is<Arithmetic | Unary | Compare | Not | Convert>(operation)) throw new Error("Expected a closed computation");
     simple(frame, source, variables, id, operation);
 }
 
@@ -102,7 +84,7 @@ function resultSlot(operation: Arithmetic | Unary | Compare | Not | Convert): Sl
 }
 
 function valueOf(frame: mut<Frame>, source: Source, id: OperationId, operation: Arithmetic | Unary | Compare | Not | Convert): ExpressionId {
-    if (is<Compare>(operation)) return compared(frame, source, id, operation);
+    if (is<Compare>(operation)) return compared(frame, source, operation);
     if (is<Not>(operation)) {
         const value = operand(frame, source, operation.operand);
         return negated(frame.link.tree, value);
@@ -115,7 +97,7 @@ function valueOf(frame: mut<Frame>, source: Source, id: OperationId, operation: 
         const right = operand(frame, source, operation.right);
         if (device && operation.fails) return division(frame, source, operation, left, right);
         const place = placeOf(frame, source, id, operation.fails);
-        return arithmetic(frame.link, new NumericOperation(operation.operator, operation.domain, operation.policy), left, right, place);
+        return arithmetic(frame.link, operation, left, right, place);
     }
     if (is<Convert>(operation)) {
         if (device && operation.fails) return deviceNumber(frame, source, id, operation);
@@ -126,5 +108,5 @@ function valueOf(frame: mut<Frame>, source: Source, id: OperationId, operation: 
     if (device && operation.fails) return deviceNumber(frame, source, id, operation);
     const value = operand(frame, source, operation.operand);
     const place = placeOf(frame, source, id, operation.fails);
-    return single(frame.link, new NumericOperation(operation.operator, operation.domain, operation.policy), value, place);
+    return single(frame.link, operation, value, place);
 }

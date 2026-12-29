@@ -1,12 +1,10 @@
 # 6. Libraries
 
-[Shared part 0](https://github.com/tsoniclang/tsonic/blob/checked-program/spec/current/lld/00-core-and-program.md) defines meaning. [Shared part 24](https://github.com/tsoniclang/tsonic/blob/checked-program/spec/current/lld/24-native-targets.md) supplies target queries.
+[Shared part 0](https://github.com/tsoniclang/tsonic/blob/31840d91e/spec/current/lld/program/checked-program.md) defines meaning. [Shared part 24](https://github.com/tsoniclang/tsonic/blob/31840d91e/spec/current/lld/24-native-targets.md) supplies target queries.
 
 Discovery (§§1–6) supplies declarations before checking. Emission uses the selected rows of shared parts 0 and 24 and native bindings.
 
-The [worker provider](https://github.com/tsoniclang/node-mojo/blob/main/docs/host/worker_threads.md)
-transfers a port with its unread input, pending writes and attached descriptors.
-On macOS it retains the descriptors until the receipt pipe reaches EOF.
+See [part 6A](06a-boundaries.md) for archives, paths, native handles, foreign calls, scalar operations and address rights.
 
 ## 1. Files
 
@@ -35,11 +33,7 @@ The bootstrap command uses `tool.mjs` and `bytes.mjs`. The native command uses `
 
 ## 2. Finding
 
-The shared `command/package/npm` reader finds Tsonic packages in `node_modules`.
-The version and direct dependencies come from `package.json`. The import
-name, targets and private modules come from `tsonic.json`. A project can
-install providers for several targets. Only providers of the current
-target compete for a name.
+Use the target's single `.mojo` source suffix. Shared resolves the source, installation and package identity. Keep each exact Question.uses source, or null for an installed module. Inspect Question.libraries in discovery order. Each Library supplies its installed folder and instance. Check the native requirements of precisely those packages that supplied a module, including two installations with different versions. Keep consumer paths, installation paths and native roots distinct. Never reconstruct this set by parsing a module prefix.
 
 The package's `pixi.toml` lists its native needs under `[dependencies]`.
 Use one assignment per line and a quoted version. The supported values
@@ -64,11 +58,46 @@ Pixi also installs native packages imported directly from Mojo.
 - **One version for each name.** An environment of pixi has one version of each package, and every package of a build uses the environment of the application.
 - Report a missing environment separately from a missing package. In the second case name the search folder.
 
+### 2.1. Explicit Mojo imports
+
+Follow shared parts 13, 14 and 21. For a non-null `Use.source`
+group requests by installation and canonical `Use.specifier`. Unite
+the requested names before description. Keep a null source on the
+installed package path. Never try a package lookup for a file.
+Report a missing description at the original use.
+
+Read the checked absolute file in its original directory context
+with `mojo doc`, in the project's Mojo environment. Include the
+runtime search path just as for a native provider. Keep the input
+path and its content identity. Preserve the module's original
+directory structure for its own imports. An installed package
+and an explicit file both produce the same `DocModule`, overloads,
+omissions, argument and failure facts and native links. Do not give
+a local file the privileges of a standard module. Never inspect
+unrelated source files to find a declaration in a named file.
+
+Name the description by the source installation and the canonical
+relative file path. The native import path is a different name.
+Assign a distinct package root under `tsonic_sources` to each
+installation in first-use order and keep its relative Mojo module
+path, removing the suffix and a terminal `__init__`. Reject two
+different files claiming the same Mojo module. A declaration has
+one owner through aliases and re-exports. Keep the input file in
+place. Link the source root once for each participating installation,
+using the shared output writer and its collision checks. Verify the
+root against the checked file. Never substitute a provider folder
+or a different file during the change of interfaces.
+
+Exercise two files of the same name in distinct folders, repeated
+imports, re-export, calls with and without acknowledgement, an
+unsupported overload, and a malformed file. Verify the selected
+Mojo imports and run the resulting program.
+
 ## 3. Reading
 
 `libraries/document` reads the tool’s output for imports and native files. Keep the tool’s message for a failed import. For a native link that lacks `std`, give the instruction to use `pixi run` once. Keep the application’s search path unchanged.
 
-Run `mojo doc` once per package path. It gives JSON for a source package and for a compiled `.mojoc` without source. Reading existing JSON is data processing. Asking a tool to create or refresh it can execute third-party code. Use trusted packages and tools. The command does not initialize, restore, build or run the user application. On the small `shapes` package of P16, the runs took about 0.6 s each. The rows give input conventions, parameter bounds, `raises`, conditions, result origins and deprecation information. Cache a failed document as well as a successful one by resolved package path for this invocation while version, search inputs and contents remain unchanged. Invalidate on a changed identity. Preserve the first underlying import error. A wildcard adds no constraint to the other version bounds in §2.
+Run `mojo doc` once per package path. It gives JSON for a source package and for a compiled `.mojoc` without source. Reading existing JSON is data processing. Asking a tool to create or refresh it can execute third-party code. Use trusted packages and tools. The command does not initialize, restore, build or run the user application. On the small `shapes` package of P16, the runs took about 0.6 s each. The rows give input conventions, parameter bounds, `raises`, conditions, result origins and deprecation information. Resolve the packages for the shared question once, before looking up their members. All its imports share one snapshot of each installed package, including its first read failure. A new question starts with fresh search paths, versions and contents. Never carry names, failures or links from another snapshot. For parent and child imports check one invocation on failure and the same first cause at both uses. A wildcard adds no constraint to the other version bounds in §2.
 
 What it does not have, and what follows:
 
@@ -85,11 +114,11 @@ Read the defining package directly. Section 7 describes how the reader resolves 
 
 - A module of the description is a module of the package: `std.math`.
 - Preserve spelling. Escape a reserved Mojo identifier with an underscore.
-- Identity includes the installed package instance, defining module, definition and overload. Two reexports of one definition keep its identity. Distinct definitions remain distinct even with identical displayed signatures. Normalize CRLF and CR when reading condition text.
+- Identity includes the installed package instance, defining module, definition and overload. Group descriptions by defining module before giving the answer. Declare the overloads, facts and links there once. A parent exporting the same name passes the group on once by its first declared id. Keep omissions at the requested spelling with distinct ids. Both import orders give the same definition. Distinct definitions remain distinct even with identical displayed signatures. Normalize CRLF and CR when reading condition text.
 
 ## 5. Forms
 
-**Functions of modules are described.** A struct of a library, and everything that needs one, is left out: its release would be code of the library that has no place in the source and for which nobody states anything. A program that needs such a type declares a class and implements it in a native file ([section 8](#8-native-files)).
+Describe module functions and the owned handles of [§14](06a-boundaries.md#14-path-arguments-and-owned-handles). Leave out other library structs and calls requiring them. A native class with its own rules uses [§8](#8-native-files).
 
 | Mojo | Tsonic |
 | --- | --- |
@@ -123,18 +152,40 @@ For a generic operation outside these forms, a native file selects the type, wid
 | `writes` | `mut`: `replace` after success, and after an error if the function can fail. Otherwise nothing. |
 | `keeps`, `escapes` | the origins in the signature. A loan can go only where its origin stands. The types of section 5 have an origin only in an input, so nothing is kept and nothing escapes. |
 | `requires` | below |
-| `thread` | Mojo does not state it. The profile says "program": a library is called on the thread of the caller, and only a native file with its own rules can say `any`. |
+| `thread` | Use `program` unless the pinned arithmetic evidence below establishes `any`. Written native rules supply their own fact. |
 | `ends`, `reenters` | not stated, so they have their careful values |
 
-The native Pending form is in §8. The checked row at emission is ExternalRules (§7).
+Read the selected external rules under §7. A native function returning a typed pending operation must satisfy [part 5](05-tasks-and-threads.md#9-results-from-other-threads).
 
 **Guarantee.** "A loan goes only where its origin stands" is the guarantee of Mojo for code without unsafe parts. Mojo does not mark unsafe code in a signature unless its name says so. A library that breaks its own signature is outside of what can be proved, as with every description. The guarantee is about where a loan goes. It says nothing about `requires`, about threads, or about whether two inputs may overlap.
 
+**Thread of a scalar computation.** The Mojo signature alone gives
+no thread guarantee. In `libraries/standard.ts` record the pure
+numeric functions of the pinned `std.math` by defining module and
+complete documented signature. Use the source of the matching
+version to establish that only the arguments, local values, constants
+and thread-independent arithmetic helpers or intrinsics take part.
+Share a signature pattern only within a closed list of exact names.
+Include the scalar specializations of the numeric vector operations
+and the fixed integer operations. Exclude pointer and span operations,
+arbitrary trait implementations, methods and unrecognized overloads.
+Do not infer purity from a name, an import path or scalar types.
+
+Carry this fact with the selected overload through `libraries/describe`.
+`command/describe` supplies `any` for that row. The same definition
+found through its public module or its defining module gives the same
+answer. An unrecognized version, module or signature gives `program`,
+including all of `std.os`. This fact does not discharge `requires`,
+change `fails`, or admit a device call. Test the two import paths,
+different signatures and versions, and an operating system function.
+A worker using the reviewed description must still acknowledge a
+precondition when present.
+
 **Who states that a call needs nothing.** There are two sources, and no setting in `tsonic.json` that trusts a package.
 
-1. The shared command reads the written rules of external declarations from their native file’s `.rules.json`. The Mojo package reader does not consult such a file for imports.
+1. The author states the contract in `attr(native(…))` on the declaration. Shared LLD 14 §4 checks that evidence before a writer can use it.
 2. **The list of this target for Mojo's own library**, `libraries/standard`. It says what is allowed. It holds only for the pinned version, and with another version of Mojo it states nothing. A function gets a row if both are true:
-   - Each row names the defining module, the exact signature and the sentence in the documentation that states the checked condition or result. The four rows cover `atol`, `atof`, `b16decode` and `b64decode`.
+   - Each row names the defining module, the exact signature and the sentence in the documentation that states the checked condition or result. The rows cover `atol`, `atof`, `b16decode`, `b64decode` and the equal-width scalar form of `bitcast` (§19).
    - A test calls it at its limits, with `-O0`, with `-O3`, and with `-O3 -D ASSERT=none`. All three give the documented result.
 
 A user can disable Mojo assertions, so a guarantee that depends on them cannot justify admission to the list. P20 compares the following operations.
@@ -157,7 +208,7 @@ Leave container subscripts off the list. A result observed in a probe, such as `
     and that its result may end at any later time.
 
 - The first line gives the defining module, printed signature and version if known.
-- Quote the summary and description when present, trimming outer space and replacing line breaks with spaces.
+- Quote the summary and description when present, trimming outer space and replacing each CRLF, CR or LF with one space. Test decoded control characters separately from condition formatting.
 - The rest follows from the signature.
 - It replaces only the missing evidence about memory. Where a loan goes, whether inputs overlap and threads need their own statement. A function with such a condition is no function value.
 
@@ -169,11 +220,11 @@ The checker handles source conditions. Emission adds no inferred precondition or
 
 Pass a pointer to a live local directly to a synchronous native output parameter of the matching type. Pass the buffer extent in the unit required by the callee. Expose only the initialized prefix after checking the result. If a callback can outlive the call, keep its owner alive until the last callback. Never replace a checked length or a retained owner with an origin cast.
 
-Keep the receiver distinct from numbered arguments before adding native loop or state inputs. For `h.update(xs)` use the checked effects on h and xs on their own normal and failure edges. A failed call can have written xs. A callback can reenter. End exclusive access to library state before that callback. Use the same thread's loop to find the retained state on the next call. Do not count hidden operands as arguments of the source.
+Keep the receiver distinct from numbered arguments before adding a selected executor loan. For `h.update(xs)` use the checked effects on h and xs on their own normal and failure edges. A failed call can have written xs. A callback can reenter. End exclusive access to library state before that callback. Use the same thread's loop to find the retained state on the next call. Do not count hidden operands as arguments of the source.
 
 For `edit(xs.slice(i,j))` a synchronous nonretaining binding can receive a span of the live interval. Match its access and origin. A retained foreign buffer must preserve its specified extent, identity, mutations and lifetime even with spare capacity. Do not copy a view whose writes the caller must observe. A transfer such as `take(move(xs))` gives the binding the storage once by `take(xs^)`. Use the retained flag in the applicable ParameterRule. If a required guarantee cannot be established the binding does not match.
 
-Use shared part 24, Supply over selected closed applications in first provider-use order. Read `at` and `repeated` per position. Report `MOJO_LINK` at the first demanding use for a missing, duplicate or incompatible link. Keep declaration sites for the public field check. Use the supplied applied owner, overload, signature, `constructs` and external id. Never change a mode.
+Use shared part 24, Supply over selected closed applications in first provider-use order. Read `at` and `repeated` per position. Keep the first demand positions for external types and functions in OutputOrder. Pass the same order from selection through command discovery and emission. Resolve the file relative to the declaration. Stop at the first missing, duplicate or incompatible provider and report `MOJO_LINK` at its demanding use. Keep declaration sites for the public field check. Use the supplied applied owner, overload, signature, `constructs` and external id. Never change a mode.
 
 | Row | Native obligation |
 | --- | --- |
@@ -183,7 +234,7 @@ Use shared part 24, Supply over selected closed applications in first provider-u
 | CallRule | Apply the supplied rule to the indicated input or numbered place. Match stated, later, overlapping, refusal and kernel uses to a capable provider. Absence gives no additional promise. |
 | ResultOrigin | Preserve Leaf, Common and Subtree paths at their stated extent and input depth. Use the separate receiver numbering of shared part 0, ResultOrigin. Keep the actual loan or carried right. |
 
-**One positional match.** Apply §5 to each selected application. Skip defaulted keyword-only inputs. Reject required ones and positional attempts to fill one. For a described import prefer the identical form over a conversion and publish each input form once in declaration order. For a native implementation require a single match as in §8. Check modes, result, constraints, effects, loop, state and callbacks. Preserve provider identity across reexports.
+**One positional match.** Apply §5 to each selected application. Skip defaulted keyword-only inputs. Reject required ones and positional attempts to fill one. For a described import prefer the identical form over a conversion and publish each input form once in declaration order. For a native implementation require a single match as in §8. Check modes, result, constraints, effects, executor demand and callbacks. Preserve provider identity across reexports.
 
 **Where a name is.** A program writes `std.math`, and the function is in `std.math.math`. `mojo doc` does not say which names a package passes on. So a name is looked for in the module itself, then in the modules directly inside. If several of these have it, it is left out. The output imports it from the module that defines it.
 
@@ -197,21 +248,77 @@ Use shared part 24, Supply over selected closed applications in first provider-u
 
 ## 8. Native files
 
-`render.mojo` beside `render.ts` implements its external declarations.
+For the JavaScript build of the Mojo command, pass each authored
+module as source bytes with its auto imports and `named: null`.
+Native contracts live in the source. Only the programmatic reader
+supplies named rows. The host table supplies implementations.
+For the command host, use the process module for both platform
+and architecture. Select Linux on x64 and macOS on arm64.
+Leave any other pair without a selected system.
 
-- **The native files of a package are a package of Mojo**, as Mojo itself wants it: the folder has an `__init__.mojo`, and so has each folder in it with native files. The output has a link to the folder in the project or in `node_modules`, `tsonic_native/<package>`, and imports `tsonic_native.app.views.render`. So the files are compiled in place, they import each other as in every package, `from .syserror import fail`, and the editor and `mojo doc` understand them without the output.
+For a native source file with one public overload, project the
+following signatures for binding under shared part 14. Supply native
+shape and failure evidence only. The authored declaration owns
+the thread and safety contract. The import by itself grants neither.
+
+* For a fixed integer word, resolve the standard Mojo Pointer by
+  declaration path. Use the reader’s wholeNumbers list and homes.has
+  for both scalar and element names. Keep width and sign. Refer once per module
+  to the shared `pointer.Pointer` role. A pointer parameter may have
+  mutable or immutable untracked origin. Mojo can narrow a mutable
+  pointer to read-only at the call. A returned pointer must have
+  mutable untracked origin. Refuse tracked or unknown origins.
+  Preserve the pointer itself across this boundary.
+* For one explicit AnyType parameter, no input and a UInt64 result,
+  project a Plain type parameter. Require exactly one closed actual
+  and emit that type as the explicit Mojo argument. No input or
+  result occurrence identifies the actual type of a layout query.
+  Exclude default parameters, extra constraints and async forms.
+* Bind the exact input with its checked access. Preserve legal Mojo identifiers without interpreting a library parameter name.
+
+Use the selected source or explicit binding of a declaration. Resolve a module and a symbol by identity.
+
+- **The native files of a package are a package of Mojo**, as Mojo itself wants it: the folder has an `__init__.mojo`, and so has each folder in it with native files. Read module paths relative to the documented package root. Omit that whole root when descending into it, even for a folder named `sample.a`. The output has a link to the folder in the project or in `node_modules`, `tsonic_native/<package>`, and imports `tsonic_native.app.views.render`. So the files are compiled in place, they import each other as in every package, `from .syserror import fail`, and the editor and `mojo doc` understand them without the output.
 - When passing an address to foreign code, keep the pointer typed for as long as possible. Converting it to an integer loses its origin. If the call needs an integer address, including inside an argument array, keep its owner alive through the call with an explicit use after it. A foreign call that retains an address needs a corresponding owner for the entire retention period.
-- The command looks for `fs.mojo` first and otherwise tries `fs/__init__.mojo`. Use only the second form if the folder `fs` also has native files. A name in Mojo can denote only one module or package.
+- Resolve the exact reader import, including the package initializer for a package. A file and a package cannot supply the same selected module.
 - Run `mojo doc` once per demanded native package with the runtime search path. Check selected signatures only. Apply §7 diagnostics also to missing files and missing `__init__.mojo`. Match repeated type parameters consistently across all inputs.
 - **Bounds of a function.** Link the implementation once per declaration. Match its native signature at each closed use. Where a native type parameter first occurs, record the input and the path through its type arguments. For example, `List[T]` binds `T` at element zero of that type, regardless of the order of the parameters in the two declarations. For a parameter that Mojo requires on the call, keep the same path and its position among the explicit parameters. Use the closed type there even when the first occurrence is in the result. A callback parameter follows the callback rule below. Before emission check the documented bounds against the chosen representation with the same trait table as for classes. A loan uses the type of its place. A value with a planned release can pass through a `Movable` parameter, but a destructor cannot perform its plan. Reject a missing trait with MOJO_LINK at the use, naming the argument and trait. Read the terminal of each binding path from shared TypeContents. Refuse an invalid path at the demanding use.
-- **One implementation.** Compare all overloads of the name, accounting for the optional loop and state after the receiver. Two matches give MOJO_LINK in either order, even when one raises and the other does not. Skip asynchronous Mojo implementations. Accept `ref` for a read input and `deinit` for a consumed one. For a single match, `raises` is allowed only if the declaration can fail.
-- The provider supplies the declaration rules in `render.rules.json` at description time.
-- The file uses ordinary types of Mojo, those of [section 5](#5-forms), and structs of its own. For a result that comes later, a wait and a state between two calls it imports `tsonic_runtime.loop` and `tsonic_runtime.task` ([part 5](05-tasks-and-threads.md#9-results-from-other-threads)). A `Handler` can use `Failure`. A library that delivers program events uses the [two hooks](05-tasks-and-threads.md#11-an-entry-that-waits) in `tsonic_runtime.events` and the owning `Called` in `tsonic_runtime.callback`. A file handle can use `Lock` from `tsonic_runtime.inbox` to guard the waiters for concurrent `close` calls, because dropping the first closer must leave the others able to receive the result.
+- **One implementation.** Compare all overloads of the name, accounting for the selected executor loan after the receiver. Two matches give MOJO_LINK in either order, even when one raises and the other does not. Skip asynchronous Mojo implementations. Accept `ref` for a read input and `deinit` for a consumed one. For a single match, `raises` is allowed only if the declaration can fail.
+- The provider states the behavior on the declaration in `render.ts`.
+  The shared reader binds each marker to the following declaration,
+  including each overload. It binds input facts by parameter name.
+  Keep receiver facts on the operation. Use member selectors on a
+  class and express trusted type capabilities with `implements`.
+
+  ```ts
+  import { attr, native } from "lang:attributes";
+  attr(native({ fails: false, thread: "program", requires: "nothing" }),
+      { pixels: native({ escapes: "no" }) });
+  export declare function draw(pixels: uint8[]): void;
+  ```
+
+  When packaging the compiler, pass the
+  complete selected source to shared. The implementation table maps
+  host modules to native files only. No build helper reads the marker,
+  synthesizes facts from it or adds a default permission. The Mojo
+  reader may describe modules supplied by Mojo. A described declaration
+  and an authored declaration each have one supplier of evidence.
+
+  Read `external(id)` for the admitted contract, receiver, signature
+  and closed arguments. The shared command checks archive declarations
+  against the package, even on unused operations. Resolve a machine
+  library and symbol only for reached requests on the selected system.
+  Exercise native calls, changes of contract, callbacks and the compiler
+  build through this same source path.
+- Use ordinary Mojo types under §5. The package owns any native state. Keep its selected class or handle alive through the complete call. For a later answer preserve the checked task and callback contract of [part 5](05-tasks-and-threads.md).
 - A native result `Sequence<T>` is `NativeSequence[T](source^)` from `tsonic_runtime.producer`. The source implements `Producer` with `comptime Item = T`, `next(mut self) raises Failure -> Optional[Self.Item]` and `close(deinit self, started: Bool) raises Failure`. Before the first request, close receives false. A native class with a checked hook runs that hook before native destruction, also on failure. Pass the owned native value and its checked hook to a typed runtime function in `runtime/async/frame`. It lends the value to the hook with the loop if needed. Mojo destroys the value after that call.
-- **Inputs beside the declaration.** The function has the inputs of its declaration in their order. Before them it can have `mut loop: Loop`, then one `mut` state of a `Defaultable` struct in the module. A caller in Tsonic does not see them. Only the inputs that are more than those of the declaration are taken for them: a declared input can be `Defaultable` too.
+- Pass the declared inputs in order. Supply the caller executor only for `effects.needsExecutor`, after the receiver if present. This includes a zero-argument function. No target-created state slot participates in overload selection.
 - A native input for `mut<Slice<T>>` takes a span in a binding for reading. Only its elements can change. Write `MutSpan[T, _]`, `MutSpan[T, MutUnsafeAnyOrigin]` or `Span[T, MutUnsafeAnyOrigin]`. Mojo 1.3.0 documents the first as `MutSpan[T]`. The mutable alias fixes the element access even when the origin is inferred. A named inferred parameter of type `MutOrigin` supplies the same mutable access. For reading use the origins of section 5. Mojo documents an inferred `_` without the origin argument. Plain `Span[T, _]` is for reading only. Reject a mutable binding or an immutable element origin for a mutable slice, and reject a mutable element origin for a read-only slice.
 - **C functions.** Mojo takes one declaration of a C function for a whole program and refuses a second one with other types. So a native file that uses `external_call` passes the same types as Mojo's own library does: a pointer where the function has a pointer, and `Int` for the results of `opendir`, `readdir`, `realpath` and `getcwd`.
 - A slice result is a span by value. Its origin carries the loan of the elements. Match a read or mutable span with the same origin rules as an input. A loan of another place uses the reference convention.
+- For a direct loan read the root providers from the result binding. Translate the receiver to self and each parameter to its actual Mojo argument after the hidden inputs. Mojo checks a tracked `ref[first]` against that argument’s origin. A projection such as `ref[self.items[0]]` still borrows self. Require the named root to be permitted. Refuse `ref[second]` for a loan of first even if both types match. Refuse an untracked or undecipherable reference. Check both orders with two equal-typed inputs.
+- For a span returned under a named origin require its input to carry that same origin. A raw pointer view with an unsafe span origin gives no such proof. Its explicit native contract must supply the result source and the acknowledged lifetime condition or the selected device read role (§7). The span still has to match element access. Never infer a source from element type or from a native name.
+- Written provider rules supply guarantees the signature cannot express. Entry failure is an upper bound. A native function, method or constructor without `raises` has no entry failure. With `raises`, convert the actual error at the call. Making a task from `Pending` adds no entry failure. Execution and close belong to the typed Pending handoff or the NativeSequence producer’s next and consuming close. Retaining a callback beyond the call requires an owned callback input and its consuming end. Its provider rules govern timing and overlap. A borrowed method argument or a non-owning callable gives no right to retain it.
 - A closed `comptime<uint32>` argument of a native class corresponds to an `Int` parameter. Use its decimal value in the matched signature and as a numeric parameter in the printed type, including on a constructor. Reject an argument of a different domain at the bound. On host and device use constructs() for an external and Constructor(receiver) for a body. Apply the given closed result type.
 - **A declared class** maps to the bound native struct. Read the class and the constructor decision from the shared external operation. The link id is opaque. Its constructor is `__init__`, and its methods are methods of the struct. Its type parameters correspond by position to the parameters of the declaration. The compiler writes the selected arguments on both the type and the constructor. It checks the bounds in `mojo doc` at the use, using the documented traits of a native struct when that struct is an argument, with MOJO_LINK naming the argument and the trait when they do not agree. When the native generic relies on automatic destruction and cannot perform a required program end, report MOJO_LINK at the argument. A native handle, a text, a list of numbers or a class of these fields can be an argument when the Mojo destructor does the whole job. This holds through containers. `Box<Key[]>` is possible with a native handle `Key`. A hook such as `@drop` on `Held` rules out both `Box<Held>` and `Box<Held[]>`. A function with an owned capture and a task also need the release plan of the program. Keep its ownership in Tsonic, because a native destructor has no loop or release plan. A method may have its own parameters in addition to those of the struct. Run the native destructor at the planned end ([part 3](03-loans-and-releases.md#7-releases)).
 
@@ -227,11 +334,7 @@ imposes no public field requirement. Extra native fields are allowed.
 
 **Program types.** Use a target source, for example `boundary.mojo.ts`, when a native file cannot name a type in the declaration. A function result, a list of functions as an input, or a result whose record belongs to the program gives MOJO_LINK at its first demanding use. In the target source return the function, traverse the list or construct the record in Tsonic. Declare as native only the operations that use types the native file can name. A generic operation may pass its type argument through without naming a concrete program type.
 
-**Native callbacks.** The runtime declares `Callback(Movable)` with `end(deinit self, mut loop: Loop) raises Failure`. The native package declares a trait that directly refines `tsonic_runtime.callback.Callback`. For example, `trait Tick(Callback)` declares `invoke(self, mut loop: Loop) raises Failure` for a function without arguments or result. The native function takes `[F: Tick, //]` and a parameter `f: F` for reading or `var f: F` for ownership. Only the latter can end it. The caller constructs the wrapper at this argument. A borrowed function, including one invoked with mutable access to captured state, lends the wrapper for reading. Match the bound in the document of the function to the trait and carry it on the link for that input. Mojo checks the signature against the methods in [part 4](04-functions.md#6-function-values). There is no catalog of signatures.
-
-A callback may install a callback of the same type, including from a release. Pass the program's loop to both methods. The generated wrapper calls through the typed table of [part 4](04-functions.md#6-function-values) so that registration never requires its own address while Mojo instantiates it. The trait and the native handler have no dependency on the generated table.
-
-The author can name numbers, texts and native types. A signature requiring a type of the program, or an asynchronous result, gives MOJO_LINK at its first selected use. Keep the callback with such values in Tsonic and pass a function such as `() => f(value)` across the boundary. Never hold a loan of loop state across `invoke`. The callback may enter the same library. An owned callback kept for later runs belongs to a [handler of the loop](05-tasks-and-threads.md) generic in its type. On cancellation or completion the handler ends it. A failure follows the handler's ordinary failure path.
+**Native callbacks.** Read the exact method identities, receiver, input modes, result and trait bounds at this binding. Keep the invocation and consuming end separate. [Part 4 §6](04-functions.md#6-function-values) governs typed recursive entries and [part 5 §14](05-tasks-and-threads.md#14-bounded-library-calls) governs Fresh and Receiver. Match each bound to the written parameter before adding a receiver. Do not add retention, callback or write facts to a bounded input. Reject incomplete supplier evidence at the use. A native function can register another function of the same type during a call or release. Keep no mutable service loan across reentry. Preserve every capture until its own end.
 
 **Files for a target.** `name.mojo.ts` is the form of the module `name` for this target, and it can import every Mojo package, also `std`. The shared command chooses it, and nothing of the choice reaches the reader or the backend.
 
@@ -239,13 +342,13 @@ The author can name numbers, texts and native types. A signature requiring a typ
 
 These are provider examples. Match them by their closed external bindings. No module name grants a native operation or extra access.
 
-- [`@tsonic/simd`](https://github.com/tsoniclang/tsonic/blob/main/spec/current/lld/target-access/29-simd.md)
+- [`@tsonic/simd`](https://github.com/tsoniclang/tsonic/blob/31840d91e/spec/current/lld/target-access/29-simd.md)
   supplies `Vector` and `Mask` on the CPU. `gpu:core` exports the same types.
   `vector.mojo` uses exactly the requested number of elements, with scalar
   alignment. It operates on power-of-two SIMD blocks and handles the tail
   without reading padding. Keep the checks and reduction order of the
   library. A CPU import needs no GPU provider.
-- [`@tsonic/memory`](https://github.com/tsoniclang/tsonic/blob/main/spec/current/lld/target-access/30-memory.md)
+- [`@tsonic/memory`](https://github.com/tsoniclang/tsonic/blob/31840d91e/spec/current/lld/target-access/30-memory.md)
   uses `List[T](unsafe_uninit_length=…)` or `Array[T, N](uninitialized=True)`.
   The element type must be `Plain`. The caller must initialize each element
   before reading, copying or exposing it, even when the allocation happens to contain zeros. Preserve the same element type and fixed extent as in part 2. Zero is valid. On a failed fill free the storage without reading unwritten elements.
@@ -258,33 +361,42 @@ These are provider examples. Match them by their closed external bindings. No mo
 
 ## 9. Library iteration
 
-A provider can expose a supported collection or producer. Apply the same Advance using part 4 §9. There is no separate iterator protocol inferred from native method names. A required unsupported native form gives MOJO_LINK at its use.
+A library iterator is an ordinary selected advance call and a test of the returned optional. A native producer uses the same selected sequence protocol as [part 5](05-tasks-and-threads.md#7-sequences).
 
-## 10. Unknown
+## 10. Selected operations
 
-Use the runtime tagged value for `builtUnknown`. Store numeric bits inline and box handles. For projections follow shared part 0, Results. Test AsNumber representability on the original bits, including the sign of zero. Keep inner absence distinct from an absent box.
+Only the representation operations in [the shared boundary table](https://github.com/tsoniclang/tsonic/blob/31840d91e/spec/current/lld/program/writers.md#selected-boundaries) have intrinsic native handling. Read the checked discriminant of the exact closed type or external id. Use one implementation per selected declaration and domain, in first-use order, including calls through values. Never request an ordinary companion for a representation operation. Reject duplicate, unknown or missing implementations at the source use.
+
+- Device and vector operations follow [part 9](09-kernels.md) and the selected vector width. Unfilled lists and arrays preserve the part 30 initialization proof.
+- [Part 6A](06a-boundaries.md#raw-addresses) owns raw addresses. A native allocator or a slice from a pointer is a regular linked call with its stated origins.
+- Both suspension overloads and uncaught delivery follow part 5. Host and claim preserve error identity and exclusive offer state under part 4 §11. Native failure detail and terminal damage are ordinary selected calls. A nonreturning call has no successor.
+- Resolve `target.linux` once on the selected system, using CompilationTarget.is_linux() for multi-system output. Do not introduce hidden state, a failure edge or dependency on an inactive branch.
+
+All package scheduling, process storage, locks, timers, thread entry, diagnostics and I/O follow their ordinary links and checked bodies. Preserve concrete argument and result origins, retention, failure and handoff even when two declarations have identical native representations.
 
 ## 11. Functions of the interface
 
 **Backend.** Pass Program, native bindings and ordered entry choices to emission.
 
 1. Pass application or library choices unchanged to shared `select` (part 1 §8).
-2. Catalog queries give ids and signatures to the embedding caller. Supply class bindings by id. Do not use catalog enumeration as output demand. Bind selected uses as in section 7.
-3. For each function call `linkFunction(options, id, module, owner, name)`. The module is a dotted name and the owner is a struct name or the empty text. On the same options, `linkValue` appends the next conversion for this function, one per input in order and then the result. Use `""` for identity or `Int`, `UInt`, `StringSpan` as in section 5. `linkNeeds(options, raises, looped, state)` records whether this function raises, takes the loop, and needs the named state struct (empty for none). `linkCallback(options, input, module, trait)` identifies the native trait of a function input by its zero-based position. A repeated callback position or an invalid parameter path gives MOJO_LINK at the use during emission. Finish these calls before starting the next function. For each closed signature, `linkParameter(options, site, input, path, trait)` supplies a bound. For a parameter to be written on the call, `linkExplicit(options, site, ordinal)` associates the last such bound with the zero-based explicit parameter position. The site is the position in `externals(program)`. Both input and type argument positions in the path are zero-based. The position after the inputs denotes the result.
+2. Catalog queries give ids and signatures to the embedding caller. Supply class bindings by id. Do not use catalog enumeration as output demand. Test an unused declaration without a file and two missing files used in opposite orders. Only the first call gets the finding. Bind selected uses as in section 7.
+3. For each function call `linkFunction(options, id, module, owner, name)`. The module is a dotted name and the owner is a struct name or the empty text. On the same options, `linkValue` appends the next conversion for this function, one per input in order and then the result. Use `""` for identity or `Int`, `UInt`, `StringSpan` as in section 5. Record the native failure bound and match the supplied executor evidence. `linkCallback(options, input, module, trait)` identifies the native trait of a function input by its zero-based position. A repeated callback position or an invalid parameter path gives MOJO_LINK at the use during emission. Finish these calls before starting the next function. For each closed signature, `linkParameter(options, site, input, path, trait)` supplies a bound. For a parameter to be written on the call, `linkExplicit(options, site, ordinal)` associates the last such bound with the zero-based explicit parameter position. The site is the position in `externals(program)`. Both input and type argument positions in the path are zero-based. The position after the inputs denotes the result.
 4. `emitMojo(program, options)` returns generated files and a manifest, or a diagnostic as in HLD §5. Locate a source failure with site and position. Include the runtime as in part 1.
 
 **Reader.** `command/describe` receives a shared `Question` and fills its `Answer` from `libraries/describe`. The shared command translates the answer into the calls in the [frontend guide](https://github.com/tsoniclang/tsonic/blob/main/docs/guide/frontend.md).
 
 | Field or call | Responsibility |
 | --- | --- |
-| `Question.uses` | collect requested names by specifier and read each group once |
+| `Question.uses` | group by requester, instance, specifier and exact source. Preserve the requested names. |
+| `Question.libraries` | inspect installed native requirements in module discovery order under §2 |
+| `Question.folder`, `library`, `members` | project root, library mode and the requested member names |
 | `module`, `found`, `missing` | describe each resolved module, then give the instance or failure for each use |
 | `item` | the id from [section 4](#4-names), name, native name and Tsonic declaration |
-| `requires`, `thread` | the condition or `nothing`, and `program` |
+| `requires`, `thread` | the condition or `nothing`, and the independently determined thread from §6 |
 | `fact` | `fails` on the function and `keeps` and `escapes` on each input |
 | `writes` | each `mut` input |
 | `omitCall`, `omit` | when an input cannot be represented, give the input count with empty alternatives translated to `never`. Otherwise report the omitted name. Both forms include the reason. |
-| `nameItems`, `nameItem` | the shared command handles the external declarations of native files in `command/project/rules` |
+| Authored declarations | shared binds the marker in the source before signature checking |
 
 **Example.** For `import { atol, exp } from "app.numbers"`, these two native functions yield six signatures below.
 
@@ -307,6 +419,7 @@ Use the runtime tagged value for `builtUnknown`. Store numeric bits inline and b
 | calls of the positional, numeric, text, span, list and optional forms in `acme`, with separate declaration and refusal cases for the rest of section 5 | libraries |
 | check the documented results and errors of each `standard` row at its limits in all three builds. Each refusal must raise an error. | libraries |
 | the shared compiler must accept every declaration the reader makes for `std`. Import every documented function name of every module in the installed package. Only LINK10 at the imported name is permitted. | libraries |
-| two implementations in either order with optional loop or state, a native file with a wrong convention, type or `raises`, one that is missing, and a folder without `__init__.mojo` | command |
+| two implementations in either order with an executor requirement, a native file with a wrong convention, type or `raises`, one that is missing, and a folder without `__init__.mojo` | command |
 | native files: a failure, a result that comes later, a state between two calls, a class with a constructor and methods, `fs.ts` beside `fs/promises.ts` | command |
+| a native Deque retaining a numbered owner with a hook after a pop, or a sequence whose close can fail. Require MOJO_LINK at the use and no output in both cases. | lifetimes |
 | an installed npm package of Tsonic with its own native files, missing and incompatible native versions together, and only the reached dependencies | command |

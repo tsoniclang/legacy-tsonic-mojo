@@ -1,7 +1,8 @@
 import { Id } from "@base/identity/id";
 import type { Body } from "@core/bodies/body";
-import { type Exit, Leave } from "@core/operations/control";
-import type { WaitingId } from "@core/bodies/release";
+import { Choose, type Exit, Leave, Loop, Protect, ReturnExit, Scope } from "@core/operations/control";
+import { CallerError, Closer, Finalizer, Handler, type RouteId, type WaitingId } from "@core/bodies/release";
+import type { Verified } from "@core/bodies/verified";
 import { type Edge } from "@core/bodies/edge";
 import type { LoopId, LoopMark } from "@core/storage/marks";
 import type { OperationId, OperationRow } from "@core/operations/operation";
@@ -10,6 +11,28 @@ import { appendRow, createList, type List, popRow, rowAt, rowCount } from "@plat
 import type { Outline } from "@program/rows/outline";
 import type { ExpressionId } from "../frame/expression.js";
 import type { Source } from "../frame/source.js";
+
+// A shared native raise must also set the same bypass and waiting state.
+// Equal action tails alone say nothing about where their failure arrives.
+export function sameFailure(code: Verified, left: RouteId, right: RouteId): boolean {
+    const before = code.arrival(left);
+    const after = code.arrival(right);
+    const first = before.waiting;
+    const second = after.waiting;
+    if (first === null ? second !== null : second === null || !first.same(second)) return false;
+    const closing = before.closing;
+    const other = after.closing;
+    if (closing === null ? other !== null : other === null || !closing.same(other)) return false;
+    const a = code.route(left).to;
+    const b = code.route(right).to;
+    if (is<Handler>(a) && is<Handler>(b)) return a.protect.same(b.protect) && a.error.same(b.error);
+    if (is<Finalizer>(a) && is<Finalizer>(b)) return a.waiting.same(b.waiting);
+    if (is<CallerError>(a) && is<CallerError>(b)) return a.error.same(b.error);
+    if (!is<Closer>(a) || !is<Closer>(b)) return false;
+    const x = a.error;
+    const y = b.error;
+    return x !== null && y !== null && x.same(y);
+}
 
 // A way through a finalizer, and its number in the variable `way`.
 export class Passage implements ImplicitlyCopyable {
@@ -37,13 +60,35 @@ export class Guard implements ImplicitlyCopyable {
     // The variables `way` and `error`. Null if the finalizer never ends.
     readonly way: ExpressionId | null;
     readonly error: ExpressionId | null;
+    readonly terminal: OperationId | null;
 
-    constructor(protect: OperationId, kinds: uint32, way: ExpressionId | null, error: ExpressionId | null) {
+    constructor(protect: OperationId, kinds: uint32, way: ExpressionId | null, error: ExpressionId | null, terminal: OperationId | null) {
+        this.terminal = terminal;
         this.protect = protect;
         this.kinds = kinds;
         this.way = way;
         this.error = error;
     }
+}
+
+// Follow only a straight tail. A branch, second transfer or nested handler
+// must keep the general continuation mechanism.
+export function terminalReturn(code: Verified, id: OperationId): OperationId | null {
+    const original = code.body.row(id).operation;
+    if (!is<Protect>(original) || original.handler !== null) return null;
+    let block = original.body;
+    while (block.count !== 0) {
+        for (let i: uint32 = 0; i + 1 < block.count; i += 1) {
+            const op = code.body.row(code.body.operation(block, i)).operation;
+            if (is<Choose | Loop | Protect | Scope | Leave>(op)) return null;
+        }
+        const last = code.body.operation(block, block.count - 1);
+        const op = code.body.row(last).operation;
+        if (is<Leave>(op) && is<ReturnExit>(op.exit) && code.reached(last)) return last;
+        if (!is<Scope>(op)) return null;
+        block = op.body;
+    }
+    return null;
 }
 
 // No loop of the program has such a large number.

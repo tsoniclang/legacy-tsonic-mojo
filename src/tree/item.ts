@@ -98,9 +98,11 @@ export class StructEnd implements ImplicitlyCopyable {
 export class ElementTrait implements ImplicitlyCopyable {
     readonly name: Id<Binding>;
     readonly element: Id<Type>;
+    readonly associated: string;
 
-    constructor(name: Id<Binding>, element: Id<Type>) {
+    constructor(name: Id<Binding>, element: Id<Type>, associated: string) {
         this.name = name;
+        this.associated = associated;
         this.element = element;
     }
 }
@@ -108,7 +110,7 @@ export class ElementTrait implements ImplicitlyCopyable {
 // What stands in the head of a struct.
 export class StructForm implements ImplicitlyCopyable {
     // It contains loans for reading, or for change.
-    readonly reads: boolean;
+    readOrigins: uint32;
     readonly changes: boolean;
     readonly copies: CopyForm;
     // Null if Mojo releases the values by itself.
@@ -117,7 +119,7 @@ export class StructForm implements ImplicitlyCopyable {
     readonly trait: Id<Binding> | ElementTrait | null;
 
     constructor(reads: boolean, changes: boolean, copies: CopyForm, end: StructEnd | null, trait: Id<Binding> | ElementTrait | null) {
-        this.reads = reads;
+        this.readOrigins = reads ? 1 : 0;
         this.changes = changes;
         this.copies = copies;
         this.end = end;

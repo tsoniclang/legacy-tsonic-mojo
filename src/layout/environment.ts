@@ -5,35 +5,50 @@ import type { Body } from "@core/bodies/body";
 import { ClosureBuild } from "@core/operations/build";
 import type { ClosureId, ClosureKey } from "@core/storage/key";
 import type { OperationRow } from "@core/operations/operation";
+import type { Origin } from "@core/storage/origin";
 import type { Slot } from "@core/storage/slot";
 import { type Action, RunEnd } from "@core/bodies/release";
 import type { FunctionEnd, Verified } from "@core/bodies/verified";
-import { type borrow, Error, is, type mut, type uint32 } from "@platform/core";
+import { type borrow, Error, is, move, type mut, type uint32 } from "@platform/core";
+import type { Outside } from "@program/types/outside";
+import type { Selection } from "@program/targets/selection/selection";
 import type { BodyList } from "@program/rows/body-list";
 import type { Program } from "@program/rows/program";
 import type { Releasing } from "@program/targets/releasing";
 import { Stays } from "@program/targets/control/stays";
 import type { TypeId } from "@types/rows/type-rows";
+import { forwarded } from "./thread.js";
 
 // Where the environment of each closure lies.
 export class Environments {
+    readonly unresolvedJob: Origin | null;
     // By closure: one if its environment is in a block.
     private blocks: Uint32Vector;
+    // The original arrow determines which captures may be consumed. A
+    // repeatable supplier keeps its discipline at a consuming destination.
+    private consuming: Uint32Vector;
     // By type: one for a function type of which some value has an environment in a block.
     private owners: Uint32Vector;
+    // §35.1. Environments that stay in the creating frame also need a field at dispatch.
+    private capturedTypes: Uint32Vector;
 
     // Where each closure gets its captures. Only a proved end can use their original suppliers.
     private creators: Uint32Vector;
     private builds: Uint32Vector;
     private direct: Uint32Vector;
 
-    constructor(program: Program, bodies: BodyList) {
+    constructor(program: Program, selection: Selection) {
+        const bodies: borrow<BodyList> = selection.bodies;
         const count = program.closures();
         this.creators = zeros(count);
         this.builds = zeros(count);
         this.direct = zeros(count);
-        this.blocks = zeros(count);
+        let blocks = zeros(count);
+        this.unresolvedJob = forwarded(program, selection, blocks);
+        this.blocks = move(blocks);
+        this.consuming = zeros(count);
         this.owners = zeros(program.types.count());
+        this.capturedTypes = zeros(program.types.count());
         for (let body: uint32 = 0; body < bodies.count; body += 1) {
             const code: borrow<Verified> = bodies.code(program, body);
             const stays = new Stays(code);
@@ -43,7 +58,11 @@ export class Environments {
                 if (!is<ClosureBuild>(operation)) continue;
                 this.creators.replace(operation.body.position, body);
                 this.builds.replace(operation.body.position, id.position);
-                if (operation.captures.count === 0 || stays.inside(program, id)) continue;
+                if (operation.captures.count === 0) continue;
+                const type = code.body.slot(operation.result).type;
+                if (program.callableOnce(type)) this.consuming.replace(operation.body.position, 1);
+                if (selection.index.body(body)) this.capturedTypes.replace(type.position, 1);
+                if (this.blocks.at(operation.body.position) === 0 && stays.inside(program, id)) continue;
                 this.blocks.replace(operation.body.position, 1);
                 this.owners.replace(code.body.slot(operation.result).type.position, 1);
             }
@@ -98,7 +117,11 @@ export class Environments {
         }
     }
 
+    once(closure: ClosureId): boolean { return this.consuming.at(closure.position) !== 0; }
     block(closure: ClosureId): boolean { return this.blocks.at(closure.position) !== 0; }
+    functionObject(type: TypeId, outside: Outside): boolean {
+        return this.capturedTypes.at(type.position) !== 0 || outside.gives(type);
+    }
     owned(type: TypeId): boolean { return this.owners.at(type.position) !== 0; }
 }
 

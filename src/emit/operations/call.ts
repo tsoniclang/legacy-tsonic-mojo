@@ -1,29 +1,29 @@
+import { MachineTarget } from "@core/operations/machine";
+import { machineCall } from "./machine.js";
+import { positionType } from "../values/position.js";
 import { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import { Uint32Vector } from "@base/identity/uint32-vector";
-import { BuiltInTarget, type Call, OpenTarget, SlotTarget, ValueTarget } from "@core/operations/call";
-import type { InstanceId, InstanceKey } from "@core/storage/key";
+import { BuiltInTarget, type Call, SlotTarget, ValueTarget } from "@core/operations/call";
+import type { ExternalKey, InstanceId, InstanceKey } from "@core/storage/key";
 import type { OperationId } from "@core/operations/operation";
 import { Error, is, move, type mut, type uint32 } from "@platform/core";
-import { builtError, builtRegExp, builtUnknown, familyList, familyMap, familyPlace, familyText } from "@types/builtins/operations";
-import { runtimeExchangeplace, runtimeLendmut, runtimeMakefailure } from "../../runtime/catalog.js";
-import { type Expression, Reference } from "../../tree/expression.js";
-import { runtimeCall, runtimeCall2, whichConstructor } from "../adapters/apply.js";
+import { builtErrorText } from "@types/builtins/operations";
+import { runtimeLendmut } from "../../runtime/catalog.js";
+import { intrinsicOptional } from "../../tree/intrinsic.js";
+import { Assign } from "../../tree/statement.js";
+import { type Expression, Reference, Subscript } from "../../tree/expression.js";
+import { runtimeCall, whichConstructor } from "../adapters/apply.js";
 import { deviceCall } from "../adapters/device.js";
 import { valueCall } from "./closure.js";
-import { type ExpressionId, invoke, load, reference, typeValue } from "../frame/expression.js";
+import { type ExpressionId, invoke, invoke1, load, member, reference, typeValue } from "../frame/expression.js";
+import { giveFrame } from "../frame/placement.js";
 import type { Frame } from "../frame/frame.js";
 import { libraryCall } from "../adapters/library.js";
 import type { Link } from "../frame/link.js";
-import { listCall } from "./list.js";
-import { mapCall } from "./map.js";
-import { finish, input, passed, seen, variableOf } from "../slots/operand.js";
-import { patternCall } from "../values/pattern.js";
-import { resourceCall } from "../values/shared.js";
+import { finish, input, passed, variableOf } from "../slots/operand.js";
 import type { Source } from "../frame/source.js";
-import { textCall } from "../values/text.js";
 import { valueType } from "../types/typing.js";
-import { unknownCall } from "../values/unknown.js";
 import type { Variables } from "../slots/variable.js";
 import { viewCall } from "../values/view.js";
 
@@ -69,7 +69,11 @@ function specialized(link: mut<Link>, index: uint32): ExpressionId {
 function direct(frame: mut<Frame>, source: Source, operation: Call, id: Id<InstanceKey>): ExpressionId {
     const object = frame.link.names.constructors.type(id);
     const selected = frame.link.gpu.selected(source.program, source.body, frame.current);
-    const callee = selected === null ? calledInstance(frame.link, id) : specialized(frame.link, selected);
+    const elements = source.forwardsPosition(operation.result) ? frame.link.names.elements.at(id, 0)
+        : frame.link.names.elements.selected(source.body, frame.current);
+    const form = elements === null ? null : frame.link.names.elements.form(elements).pair;
+    const binding = elements !== null ? frame.link.elementFunction(id, elements) : null;
+    const method = frame.link.gpu.device === null ? frame.link.names.methods.name(id) : null;
     let inputs = new IdList<Expression>();
     const number: uint32 = object === null ? 0 : frame.link.names.constructors.number(id);
     if (number !== 0) inputs.append(whichConstructor(frame.link, number));
@@ -85,54 +89,69 @@ function direct(frame: mut<Frame>, source: Source, operation: Call, id: Id<Insta
     for (let position: uint32 = 0; position < operation.inputs.count; position += 1) {
         const value = source.code.body.taken(source.code.body.at(operation.inputs, position));
         const row = source.program.input(source.program.at(rows, position));
-        inputs.append(passed(frame, source, value, row.type, row.content));
+        const given = passed(frame, source, value, row.type, row.content);
+        if (form !== null && form.projects(position)) {
+            const part = frame.link.tree.expressions.at(given);
+            if (!is<Subscript>(part)) throw new Error("Expected a direct element of the selected collection");
+            if (position === form.first) {
+                inputs.append(part.value);
+                changes.append(1);
+            }
+            inputs.append(part.index);
+            changes.append(0);
+            continue;
+        }
+        inputs.append(given);
         changes.append(row.content.mutable() ? 1 : 0);
     }
-    const given = apart(frame, inputs, changes);
+    let given = apart(frame, inputs, changes);
+    giveFrame(frame, source, operation, given);
+    if (method !== null) {
+        const at: uint32 = source.layout.looped(source.layout.bodies.instance(id)) ? 1 : 0;
+        const callee = member(frame.link.tree, given.at(at), method);
+        let args = new IdList<Expression>();
+        for (let i: uint32 = 0; i < given.count(); i += 1) if (i !== at) args.append(given.at(i));
+        return invoke(frame.link.tree, callee, args);
+    }
+    const callee = binding !== null ? reference(frame.link.tree, binding)
+        : selected === null ? calledInstance(frame.link, id) : specialized(frame.link, selected);
     return invoke(frame.link.tree, callee, given);
-}
-
-// makefailure(text, place)
-function failure(frame: mut<Frame>, source: Source, operation: Call, id: OperationId): ExpressionId {
-    const value = source.code.body.taken(source.code.body.at(operation.inputs, 0));
-    const text = seen(frame, source, value);
-    const place = frame.link.place(source.code.body.row(id).origin);
-    return runtimeCall2(frame.link, runtimeMakefailure, text, place);
-}
-
-function exchange(frame: mut<Frame>, source: Source, operation: Call): ExpressionId {
-    const place = input(frame, source, operation, 0);
-    const next = input(frame, source, operation, 1);
-    return runtimeCall2(frame.link, runtimeExchangeplace, place, next);
-}
-
-function builtIn(frame: mut<Frame>, source: Source, id: OperationId, operation: Call, target: BuiltInTarget): ExpressionId | null {
-    const built = target.operation;
-    const family = built.family;
-    if (built.same(builtError)) return failure(frame, source, operation, id);
-    if (family.same(familyList)) return listCall(frame, source, id, operation, built);
-    if (family.same(familyMap)) return mapCall(frame, source, id, operation, target);
-    if (family.same(familyText)) return textCall(frame, source, id, operation, target);
-    if (family.same(builtRegExp.family)) return patternCall(frame, source, id, operation, built);
-    if (family.same(builtUnknown.family)) return unknownCall(frame, source, operation, target);
-    if (family.same(familyPlace)) return exchange(frame, source, operation);
-    return resourceCall(frame, source, id, operation, built);
 }
 
 export function call(frame: mut<Frame>, source: Source, variables: Variables, id: OperationId, operation: Call): void {
     const target = operation.target;
-    if (is<OpenTarget>(target)) throw new Error("A body of an instance has a call of a template");
+    if (is<MachineTarget>(target)) {
+        const value = machineCall(frame, source, id, operation, target);
+        return finish(frame, source, variables, id, value);
+    }
     if (is<BuiltInTarget>(target)) {
-        const value = builtIn(frame, source, id, operation, target);
-        if (value !== null) finish(frame, source, variables, id, value);
-        return;
+        if (!target.operation.same(builtErrorText)) throw new Error("Expected an error message");
+        const error = input(frame, source, operation, 0);
+        const value = member(frame.link.tree, error, "text");
+        return finish(frame, source, variables, id, value);
     }
     if (frame.link.gpu.device !== null) return deviceCall(frame, source, variables, id, operation);
     if (is<SlotTarget>(target)) return viewCall(frame, source, variables, id, operation);
     if (is<ValueTarget>(target)) return valueCall(frame, source, variables, id, operation);
     if (is<Id<InstanceKey>>(target)) {
         const value = direct(frame, source, operation, target);
+        const result = operation.result;
+        if (result !== null && source.forwardsPosition(result)) {
+            const paths = frame.link.names.elements.positions.returns.paths(target.position);
+            const type = positionType(frame.link, paths);
+            const saved = frame.keep(value, type);
+            return frame.settle(result, saved);
+        }
+        const holder = frame.link.names.elements.positions.holder(source.body, id);
+        if (holder !== null) {
+            const field = frame.space(holder);
+            if (field === null) throw new Error("A returned position without a frame field");
+            const wrap = frame.link.tree.expressions.add(intrinsicOptional);
+            const save = invoke1(frame.link.tree, wrap, value);
+            return frame.statement(new Assign(field, save));
+        }
         return finish(frame, source, variables, id, value);
     }
+    if (!is<Id<ExternalKey>>(target)) throw new Error("Expected a closed call target");
     libraryCall(frame, source, variables, id, operation);
 }

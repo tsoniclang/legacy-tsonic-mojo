@@ -1,17 +1,18 @@
 import { Cleanup, type Field } from "@core/storage/layout";
 import { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
-import { is, move, type mut, type uint32 } from "@platform/core";
+import { Error, is, move, type mut, type uint32 } from "@platform/core";
 import { appendRow, createList, type List, rowAt, rowCount } from "@platform/list";
-import { kindArray, kindList, kindMutex, kindShared, produces } from "@types/domains/domains";
+import { UnsafeCell } from "@types/rows/carrier";
+import { kindArray, kindList, produces } from "@types/domains/domains";
 import type { TypeId, TypeRow } from "@types/rows/type-rows";
-import { fieldAt, fieldRun } from "../../layout/class.js";
+import { fieldAt, fieldRun, fieldName } from "../../layout/class.js";
 import { plainType } from "../../layout/shape.js";
 import { insideOf } from "../../layout/step.js";
 import { dispatched, onlyArm, tagged } from "../../layout/union.js";
 import { concat, decimal } from "../../platform/format.js";
-import { runtimeAddressof, runtimeDeferarm, runtimeDroparm, runtimeEndvalue, runtimeFailure, runtimeForget, runtimeReleases, runtimeStartshared, runtimeSteparray, runtimeStepbox, runtimeSteplist,
-    runtimeStepmap, runtimeStepmaybe, runtimeStepmaybebox, runtimeStepshared, runtimeTakefrom, runtimeUnionarm } from "../../runtime/catalog.js";
+import { runtimeAddressof, runtimeDeferarm, runtimeDroparm, runtimeEndvalue, runtimeFailure, runtimeForget, runtimeReleases,
+    runtimeSteparray, runtimeStepbox, runtimeSteplist, runtimeStepmaybe, runtimeStepmaybebox, runtimeTakefrom, runtimeUnionarm } from "../../runtime/catalog.js";
 import { Binding } from "../../tree/binding.js";
 import type { Block } from "../../tree/block.js";
 import { FunctionItem } from "../../tree/item.js";
@@ -20,15 +21,17 @@ import { operatorEqual, operatorIs } from "../../tree/operator.js";
 import { Routine } from "../../tree/routine.js";
 import { Evaluate, Handler, If, Inferred, jumpBreak, Protect, Return, type Statement, Variable, While } from "../../tree/statement.js";
 import { Parameter, conventionChange, conventionOwn, Outcome } from "../../tree/type.js";
-import { applied, applied2, runtimeCall, runtimeCall2 } from "../adapters/apply.js";
+import { applied, applied2, runtimeCall } from "../adapters/apply.js";
 import { negated } from "../control/control.js";
-import { containerRelease, hooked, released, releaseProducer, stepRelease } from "./ending.js";
+import { containerRelease, ending, hooked, released, releaseProducer, stepRelease } from "./ending.js";
 import { binary, type ExpressionId, integer, invoke1, invoke2, member, method0, method1, reference, take, typeValue } from "../frame/expression.js";
 import { hidden } from "../adapters/hidden.js";
 import type { Link } from "../frame/link.js";
 import { still } from "../slots/moved.js";
 import { add, call, Step } from "./stepped.js";
 import { armType, loopParameter, valueType } from "../types/typing.js";
+import { fieldChoice, itemName } from "../values/fields.js";
+import { owningRelease } from "./pending.js";
 import { armBranch } from "../types/variant.js";
 
 const runner = "runsteps";
@@ -38,7 +41,8 @@ const loopedRunner = "runlooped";
 function stepName(number: uint32): string { return concat("step_", decimal(number)); }
 
 // Whether the output releases values of the type by steps.
-function used(link: Link, type: TypeId): boolean { return link.layout.steps.at(type) !== null && link.names.structs.uses(type); }
+// A type in a signature can have layout alone, with no consuming site.
+function used(link: Link, type: TypeId): boolean { return link.layout.demand.release(type) && link.names.structs.uses(type); }
 
 // The fields that Mojo would release by itself end before the last planned one.
 function drops(step: mut<Step>, statements: mut<IdList<Statement>>): void {
@@ -47,7 +51,7 @@ function drops(step: mut<Step>, statements: mut<IdList<Statement>>): void {
         const field: Field = fieldAt(step.link.program, step.type, position);
         if (!field.content.owned() || plainType(step.link.program, field.type) || step.link.layout.releasing.has(field.type)) continue;
         const place = step.place();
-        const inside = member(step.link.tree, place, field.name);
+        const inside = member(step.link.tree, place, fieldName(step.link.program, step.type, field.name));
         step.end(statements, field.type, inside);
     }
 }
@@ -77,7 +81,7 @@ function parts(step: mut<Step>): List<Block> {
         }
         first = false;
         const place = step.place();
-        const inside = member(step.link.tree, place, field.name);
+        const inside = member(step.link.tree, place, fieldName(step.link.program, step.type, field.name));
         step.end(last, type, inside);
     }
     if (last.count() !== 0) appendRow(blocks, step.link.tree.block(last));
@@ -127,19 +131,33 @@ function arms(step: mut<Step>): IdList<Statement> {
         const arm = step.link.program.types.member(step.type, position - 1);
         if (step.link.layout.bitsOnly(arm)) continue;
         const union = step.place();
-        const words = member(step.link.tree, union, "words");
-        const inside = armType(step.link, arm);
         let one = new IdList<Statement>();
-        if (step.link.layout.releasing.has(arm)) {
-            const list = step.list();
-            const deferred = applied2(step.link, runtimeDeferarm, inside, words, list);
-            call(step.link, one, deferred);
-            const place = applied(step.link, runtimeUnionarm, inside, words);
-            if (step.link.layout.boxes.has(arm)) step.each(one, runtimeStepbox, place, arm);
-            else step.end(one, arm, place);
+        if (fieldChoice(step.link, step.type)) {
+            const field = member(step.link.tree, union, itemName(arm));
+            if (step.link.layout.steps.at(arm) !== null) {
+                const place = method0(step.link.tree, field, "value");
+                if (step.link.layout.boxes.has(arm)) step.each(one, runtimeStepbox, place, arm);
+                else step.end(one, arm, place);
+            } else {
+                let value = method0(step.link.tree, field, "take");
+                if (step.link.layout.boxes.has(arm)) value = method0(step.link.tree, value, "take");
+                const end = ending(step.link, arm, value, step.loop);
+                add(step.link, one, end);
+            }
         } else {
-            const drop = applied(step.link, runtimeDroparm, inside, words);
-            call(step.link, one, drop);
+            const words = member(step.link.tree, union, "words");
+            const inside = armType(step.link, arm);
+            if (step.link.layout.releasing.has(arm)) {
+                const list = step.list();
+                const deferred = applied2(step.link, runtimeDeferarm, inside, words, list);
+                call(step.link, one, deferred);
+                const place = applied(step.link, runtimeUnionarm, inside, words);
+                if (step.link.layout.boxes.has(arm)) step.each(one, runtimeStepbox, place, arm);
+                else step.end(one, arm, place);
+            } else {
+                const drop = applied(step.link, runtimeDroparm, inside, words);
+                call(step.link, one, drop);
+            }
         }
         const tag = member(step.link.tree, union, "tag");
         const yes = step.link.tree.block(one);
@@ -149,8 +167,8 @@ function arms(step: mut<Step>): IdList<Statement> {
     return move(result);
 }
 
-// What a lock protects.
-function locked(step: mut<Step>): IdList<Statement> {
+// Take the single inline payload for an interior cell.
+function inlinePayload(step: mut<Step>): IdList<Statement> {
     let result = new IdList<Statement>();
     const place = step.place();
     const inside = member(step.link.tree, place, "value");
@@ -182,7 +200,8 @@ function whole(step: mut<Step>): IdList<Statement> {
 // What the step of this type does.
 function content(step: mut<Step>): IdList<Statement> {
     if (step.link.layout.releasing.whole(step.type)) return whole(step);
-    if (step.link.program.types.kind(step.type).same(kindMutex)) return locked(step);
+    const carrier = step.link.program.types.carrier(step.type);
+    if (carrier !== null) return is<UnsafeCell>(carrier.kind) ? inlinePayload(step) : whole(step);
     if (dispatched(step.link.program.types.kind(step.type))) return hidden(step);
     if (produces(step.link.program.types.kind(step.type))) return produced(step);
     if (tagged(step.link.program, step.type)) return arms(step);
@@ -205,8 +224,7 @@ function content(step: mut<Step>): IdList<Statement> {
         step.each(result, boxed ? runtimeStepmaybebox : runtimeStepmaybe, place, inside);
     } else if (kind.same(kindList)) step.each(result, runtimeSteplist, place, inside);
     else if (kind.same(kindArray)) step.each(result, runtimeSteparray, place, inside);
-    else if (kind.same(kindShared)) step.each(result, runtimeStepshared, place, inside);
-    else step.each(result, runtimeStepmap, place, inside);
+    else throw new Error("Expected an array, list or optional release");
     return move(result);
 }
 
@@ -273,28 +291,13 @@ function optionalEntry(step: mut<Step>, value: ExpressionId, inside: TypeId): Id
     whenEmpty(step, statements, value, end);
     const inner = step.link.tree.bindings.add(new Binding("inner"));
     // The empty case exits before the payload moves out.
-    const taken = method0(step.link.tree, value, "unsafe_take");
+    const taken = method0(step.link.tree, value, "take");
     add(step.link, statements, new Inferred(inner, taken, false));
     call(step.link, statements, end);
     const item = reference(step.link.tree, inner);
     const given = still(step.link.program, inside) ? item : take(step.link.tree, item);
     const release = released(step.link, inside, given, step.loop);
     call(step.link, statements, release);
-    return move(statements);
-}
-
-// The weak count of the strong owners stays with the work until the payload has ended.
-function sharedEntry(step: mut<Step>, owner: ExpressionId, payload: uint32): IdList<Statement> {
-    let statements = new IdList<Statement>();
-    const number = integer(step.link.tree, payload);
-    const started = runtimeCall2(step.link, runtimeStartshared, owner, number);
-    add(step.link, statements, new Inferred(step.releases, started, false));
-    const work = step.list();
-    whenEmpty(step, statements, work, null);
-    // The empty case exits before accessing the work list.
-    const list = method0(step.link.tree, work, "unsafe_value");
-    const statement = run(step, list, null);
-    add(step.link, statements, statement);
     return move(statements);
 }
 
@@ -315,7 +318,6 @@ function entry(step: mut<Step>, held: ExpressionId, number: uint32): IdList<Stat
             call(step.link, statements, end);
             return move(statements);
         }
-        if (step.link.program.types.kind(step.type).same(kindShared)) return sharedEntry(step, owner, payload);
         if (onlyArm(step.link.program, step.type) !== null && !step.link.layout.boxes.has(inside)) return optionalEntry(step, held, inside);
     }
     const at = runtimeCall(step.link, runtimeAddressof, held);
@@ -358,7 +360,7 @@ function writeRunner(link: mut<Link>, looped: boolean): void {
         const type = new Id<TypeRow>(position - 1);
         const number = link.layout.steps.at(type);
         const needs = link.layout.releaseLooped(type);
-        if (number === null || !used(link, type) || needs && !looped) continue;
+        if (number === null || !used(link, type) || link.names.structs.pending.has(type) || needs && !looped) continue;
         const list = reference(link.tree, releases);
         const name = link.common(stepName(number));
         const callee = reference(link.tree, name);
@@ -405,14 +407,20 @@ function writeRunner(link: mut<Link>, looped: boolean): void {
 // The steps of all types of the output that have one, the function that calls them, and the release of a value from outside.
 export function writeSteps(link: mut<Link>): void {
     let looped = false;
+    let direct = false;
     for (let position: uint32 = 0; position < link.program.types.count(); position += 1) {
         const type = new Id<TypeRow>(position);
         const number = link.layout.steps.at(type);
         if (number === null || !used(link, type)) continue;
+        if (link.names.structs.pending.has(type)) {
+            owningRelease(link, type, number);
+            continue;
+        }
         if (link.layout.releaseLooped(type)) looped = true;
+        else direct = true;
         writeStep(link, type, number);
         writeRelease(link, type, number);
     }
-    writeRunner(link, false);
+    if (direct) writeRunner(link, false);
     if (looped) writeRunner(link, true);
 }

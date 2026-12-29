@@ -7,7 +7,8 @@ import type { External } from "@program/rows/boundary";
 import type { Program } from "@program/rows/program";
 import type { OutputOrder } from "./exports.js";
 import { Refusal, siteOf } from "@program/targets/refusal";
-import { kindCallable, kindList, kindStaticValue, kindString, kindUnion, produces } from "@types/domains/domains";
+import { boundReceiver } from "@source/external";
+import { kindCallable, kindList, kindStaticValue, kindString, kindUnion, numeric, produces } from "@types/domains/domains";
 import type { TypeId, TypeRow } from "@types/rows/type-rows";
 import type { Layout } from "../layout/layout.js";
 import { nativeCount, typeName } from "../layout/shape.js";
@@ -49,6 +50,7 @@ function satisfies(program: Program, layout: Layout, type: TypeId, trait: string
     const row = program.classLayout(type);
     const external = row === null ? null : row.form.external;
     if (external !== null && links.conforms(external, trait)) return true;
+    if (trait === "DType") return numeric(kind) !== null;
     const number = scalar(kind);
     const plain = number || kind.same(kindString);
     if (trait === "Copyable") return plain || program.copies(type) || layout.bits.has(type);
@@ -62,7 +64,7 @@ function missing(program: Program, layout: Layout, row: ClassLayout, id: string,
     const count = program.types.argumentCount(row.type);
     for (let i: uint32 = 0; i < count; i += 1) {
         const type = program.types.argument(row.type, i);
-        if (layout.releasing.requiresPlan(type)) {
+        if (links.stores(id) && layout.releasing.requiresPlan(type)) {
             return concat(concat(row.name, " cannot hold "), concat(shown(program, type), " with a planned release. Keep the owner in Tsonic"));
         }
     }
@@ -78,7 +80,29 @@ function missing(program: Program, layout: Layout, row: ClassLayout, id: string,
     return null;
 }
 
+// The pool can dispose of an order before run. The receiver can also close before delivery.
+function workerProblem(program: Program, layout: Layout, site: External): string | null {
+    const signature = site.signature;
+    const result = signature.receiver ? signature.result : program.types.argument(signature.result, 0);
+    if (layout.releasing.requiresPlan(result) && (layout.releasing.throws(result) || layout.releaseLooped(result))) {
+        return "An undelivered worker result needs an independent nonthrowing end";
+    }
+    for (let i: uint32 = signature.receiver ? 1 : 0; i < signature.inputs.count; i += 1) {
+        const type = program.input(program.at(signature.inputs, i)).type;
+        if (layout.releasing.requiresPlan(type) && (layout.releasing.throws(type) || layout.releaseLooped(type))) {
+            return "A cancelled worker order needs an independent nonthrowing end";
+        }
+    }
+    return null;
+}
+
 function functionProblem(program: Program, layout: Layout, position: uint32, site: External, links: SuppliedLinks): string | null {
+    const role = site.rules.effects.runtime;
+    if (role !== null && (role === "task.spawn" || role === "thread.spawn")) return workerProblem(program, layout, site);
+    if (site.signature.receiver && site.signature.inputs.count === 2) {
+        const grant = site.rules.input(1).bound;
+        if (grant !== null && grant.same(boundReceiver)) return workerProblem(program, layout, site);
+    }
     for (let i: uint32 = 0; i < rowCount(links.required); i += 1) {
         const bound: borrow<TypeBound> = rowAt(links.required, i);
         if (!is<uint32>(bound.id) || bound.id !== position) continue;
@@ -92,6 +116,8 @@ function functionProblem(program: Program, layout: Layout, position: uint32, sit
 }
 
 export function checkArguments(program: Program, layout: Layout, order: OutputOrder, links: SuppliedLinks): Refusal | null {
+    const unresolved = layout.environments.unresolvedJob;
+    if (unresolved !== null) return new Refusal("MOJO_LINK", "A scoped job needs all supplying functions at its handoff", siteOf(program, unresolved));
     for (let i: uint32 = 0; i < program.types.count(); i += 1) {
         const row: borrow<ClassLayout | null> = program.classLayout(new Id<TypeRow>(i));
         if (row === null) continue;

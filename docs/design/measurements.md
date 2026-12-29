@@ -23,7 +23,7 @@ What was run and measured with Mojo. The other parts refer to the ids.
 | P6 | blocks | Link the counter as an object file. At both `-O0` and `-O3`, the list and text hold two blocks, then zero. The final allocation leaves one block at `-O0` and zero at `-O3`. With a shared counter loaded after the Mojo runtime even the first count is zero. | `cc -fPIC -c test/cost/probes/storage/P6.c -o .temp/probe.o` then add `-Xlinker .temp/probe.o` to the build of `storage/P6_blocks.mojo` |
 | P7 | modules | circles of imports, also with classes that refer to each other; folders without `__init__.mojo`; a start file outside of the package; a native file through a link to its folder, with a relative import in it, and a folder name in backticks. Built with `-I test/cost/probes/build/P7` and `app/main_.mojo`, and with `-I test/cost/probes/build/P7/native/output` and `start.mojo` there. | `P7/app`, `P7/native` |
 | P8 | access | All three forms of the sum take about 0.00002 per element. The compiler can eliminate the loop. `a[i] += b[i]` takes 0.264 with the explicit check and 0.263 by hand. An unknown function value takes 1.08 and an inlined callee 0.22. | `P8` |
-| P9 | layout | own union with a tag 32 bytes, `Variant[String, Int32]` 32, `Optional[String]` 24, `Optional[Int32]` 8, `Optional` of our box 16. An arm that cannot be copied cannot be moved out of `union` by `case`. Table of functions in static memory works. Constructor that fails after each field: right releases. Array of owners taken apart works. Order of `Dict` after removing and adding again is right. Maps: see [part 2](lld/02-values.md#8-maps-and-sets). Mojo refuses `P9_un`, `P9_un3`, `P9_dict` and `P9_dict2`: they show what `union` and `Dict` cannot hold. | `P9_st`, `P9_un`, `P9_un2`, `P9_un3`, `P9_table`, `P9_ctor`, `P9_rec`, `P9_owners`, `P9_owners2`, `P9_dict`, `P9_dict2`, `P9_s5`, `P9_s6` |
+| P9 | layout | own union with a tag 32 bytes, `Variant[String, Int32]` 32, `Optional[String]` 24, `Optional[Int32]` 8, `Optional` of our box 16. An arm that cannot be copied cannot be moved out of `union` by `case`. Table of functions in static memory works. Constructor that fails after each field: right releases. Array of owners taken apart works. Order of `Dict` after removing and adding again is right. Mojo refuses `P9_un`, `P9_un3`, `P9_dict` and `P9_dict2`: they show what `union` and `Dict` cannot hold. | `P9_st`, `P9_un`, `P9_un2`, `P9_un3`, `P9_table`, `P9_ctor`, `P9_rec`, `P9_owners`, `P9_owners2`, `P9_dict`, `P9_dict2`, `P9_s5`, `P9_s6` |
 | P10 | errors and counts | With alternate calls failing, a typed failure takes 1.52 per call and `Error` takes 3.65. Without a failure the two forms, raising and nonraising, take 1.29 and 1.10. Atomic increment and decrement take 3.15, `ArcPointer` copy and drop 3.03, long `String` copy and drop 3.07. The literal string gives no measurable time per copy. | `P10_s4`, `P10_nested` |
 | P11 | suspension | See the [generator table](lld/05-tasks-and-threads.md#2-the-frame). For five nested calls without a loop, frames in place take 2.41 when ready, 2.07 with one wait and 7.76 when moving the waiting frame. One block per frame takes 14.91 when ready and 183.64 with one wait. The address checker runs cover end, break, failure, close before starting, close during a wait, an untaken item and 100,000 ready items. | `P11_s2`, `P11_s2b`, `P11_s2c`, `P11_s2d`, `P11_gen`, `P11_agen`, `P11_agen2`, `P11_poll`, `P11_s3` |
 | P12 | instances | With 800 closed functions, the build takes 13.92 s, peaks at 815,936 KiB and emits 243,966 bytes of code. The parameterized form takes 5.79 s, 688,364 KiB and 128,906 bytes. With 100 functions the times are 3.40 s and 2.61 s. The closed form uses types with different field names. | `P12.py` with `c 800` or `g 800`, then `c 100` or `g 100` |
@@ -37,8 +37,6 @@ What was run and measured with Mojo. The other parts refer to the ids.
 | P20 | checks in Mojo's library | 20 calls at their limits with `-O0`, `-O3` and `-O3 -D ASSERT=none`. Subscripts of `List`, `Span`, `Array` and `String`, a part of a list and `pop` are checked in the first two and not in the third: `list[5]` gave 0, `array[5]` an address, `list[1:9]` a length of 8. `Optional.value()` ends the program in all three. `atof` raises in all three. `Int.MIN // -1` ended the program with `-O0` and gave an arbitrary number with `-O3`; `1 << 64` gave 1 and arbitrary numbers. `factorial(25)` gave another arbitrary number in each build and no error; its documentation is "Computes the factorial of the integer." `x // 0` and `x % 0` gave 0. The output of `mojo doc` on `std.mojoc` has 435 module-level overloads. Counting every entry in `functions[].overloads` recursively under modules, packages, structs and traits gives 2,449. | `P20_limits`, `P20_fact`, with the name of a case or a number as the argument |
 | P21 | errors in releases | The body fails with E, two releases then throw A and B. In a function and in a frame that is closed: trace `E A B`, error B. A replacement whose release fails: the error of the release goes on, and the new value is in the place. Also with the address checker. | `P21` |
 | P22 | tokens | A wake for an earlier wait of the same live task, a second wake for the same wait, and a wake after a close do nothing. The right one goes on once. One thread only. | `P22` |
-| P23 | `Shared` and `Weak` | A hook that upgrades a `Weak` to its own block gets nothing, and the block lives until the hook and the fields have ended, also if that `Weak` is the last one. 20,000 rounds with an upgrade on another thread during the last step down: 20,001 cleanups, 20,001 blocks freed, no value came back from inside a hook. With `-O3`, the address checker and the thread checker, no report. | `P23` |
-| P24 | a pattern as a constant | A function computes a list of steps from the text `ab+c` at compile time. The list is in static memory through `global_constant`, and a struct with a pointer of the origin `ImmStaticOrigin` refers to it. Two calls give the same address. The same with `-O0` and `-O3`. Mojo refuses a field with a wildcard origin and accepts `ImmStaticOrigin`. | `P24` |
 | P25 | a closure for a library around a function value | Capturing the function value itself gives the warning that the closure does not track a wildcard origin. A copy of its two pointers with an untracked origin gives none. If the function value is used once more after the call, the text in its environment lives until then: the result is 50 with `-O3`, and with the address checker, which reports nothing. Without this use the text is destroyed before the call: what it reads is arbitrary, 3 in one run, and the address checker reported nothing. Mojo refuses the first program, because it writes `read` where Mojo now wants `imm`. When the last one, without the use after the call, ran again, it ended with a failed allocation. The closure can capture the loop for change beside it. | `P25_capture`, `P25_capture2`, `P25_capture3`, `P25_capture4`, `P25_capture5` |
 | P26 | loans of unions | A loan of `A \| B \| int32` is a struct with a word, a tag and an origin parameter. A loan of an `A` that a function returns as such a loan, stored in a struct and used after the last mention of the owner: the text is there. `===` of two loans of one object is true, and an `Atomic` behind the union changes the object itself. Arms that are a number, and absence. A call that tests the tag and reads a field: 1.26 with a reference to the union, 1.37 with the loan, which the caller makes each time. `int32 \| null` by value 1.05, as a pointer 1.05. An input `x: T` is the place of the caller for a struct, `String`, `List`, `Array[Int32, 2]` and `Optional[String]`, and a copy for `Int32` and `Optional[Int32]`. A class that is lent as an interface, and that as an arm of a union, returned from two functions and used after the last mention of the owner. | `P26_loans`, `P26_cost`, `P26_address`, `P26_views` |
 | P27 | function values | Values of one type with an environment in the frame, one in a block, and a declared function with an adapter. Each environment begins with its release function or with none. The pointer in the value has the wildcard for reading. The environment in the frame, whose last mention is before the calls, is there in each call. | `P27_values` |
@@ -58,11 +56,9 @@ In `P17_chain` a single frame advancing immediately took 35.81 for ready results
 ## 3. Outside the probe comparisons
 
 - Whole programs. Section 4 records a client build. These probe times cannot predict an application's throughput.
-- The engine for patterns: how long Mojo takes to compute the steps of a literal while it builds, and the speed of the search.
-- `Position` with and without its text, and the loop over a text.
+- Scalar traversal over a text and ordered text construction.
 - Records and unions in one module that all others import: the compile time of a large program with it.
 - Closed instances against parameters for functions that are larger or used with more types.
-- A mutex with several threads that wait.
 - `owned` inputs of large structs: a move copies their bytes, and Mojo passes them by address inside.
 - ARM and macOS.
 
@@ -97,3 +93,29 @@ applies to each operation separately.
 | Shuffle | 0.021091 | 0.044630 | 0.4726 |
 | Saturating addition | 0.029770 | 0.040031 | 0.7437 |
 | Masked load | 0.047001 | 0.064391 | 0.7299 |
+
+## 6. Generator controls
+
+Mojo 1.3.0, Linux x64, one CPU, `-O3`, shared 2566fbc1d, writer f6adf5f.
+Use [part 8 §6](lld/08-tests.md#6-cost). Each time is the best of 15 in milliseconds.
+Ratios use the unrounded times. Blocks count native allocations in the final round.
+The eight controls at 100,000 inputs checked the result and pending turns in every round.
+For 100,000 inputs the sum is 3,333,266,667 or 4,166,633,334 with a second traversal.
+
+| Function | Generated | Hand | Ratio | Blocks generated / hand | Pending turns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| items (10 million) | 4.33 | 10.84 | 0.399 | 0 / 0 | — |
+| nested (1 million) | 39.40 | 112.37 | 0.351 | 1 / 5000000 | — |
+| asyncReady | 2.46 | 0.11 | 22.476 | 1 / 0 | 0 |
+| asyncWaiting | 1.45 | 0.28 | 5.152 | 99 / 0 | 98 |
+| bodyWaiting | 0.38 | 0.14 | 2.663 | 66 / 0 | 65 |
+| delegated | 0.07 | 0.13 | 0.535 | 0 / 0 | 0 |
+| tree | 0.06 | 0.28 | 0.221 | 0 / 5 | 0 |
+| passed | 0.05 | 0.12 | 0.385 | 1 / 0 | 0 |
+| stored | 0.06 | 0.12 | 0.487 | 0 / 0 | 0 |
+| repeated | 0.09 | 0.17 | 0.514 | 0 / 0 | 0 |
+
+The six synchronous traversals meet the 1.1 limit. A known producer calls the visitor directly.
+A relay forwards the same visitor. An indirect traversal selects the producer once.
+The tree used no heap blocks in this run. An input passed into a separate function used one.
+The three asynchronous traversals with no time limit are recorded above. Their costs remain open.
